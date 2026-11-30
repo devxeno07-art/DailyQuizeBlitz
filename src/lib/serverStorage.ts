@@ -1379,3 +1379,47 @@ export const deleteServerPaperRecord = async (
 
   return removed;
 };
+
+// ==========================================
+// Cron / Scheduler Heartbeat Telemetry
+// ==========================================
+
+export interface CronHealthRecord {
+  lastTickAt?: string;
+  lastExternalTickAt?: string;
+  lastBrowserTickAt?: string;
+  lastSource?: string;
+  lastRanCount?: number;
+}
+
+const CRON_HEALTH_KEY = "cron_health.json";
+let lastHealthWriteMs = 0;
+
+export const getServerCronHealth = async (): Promise<CronHealthRecord> => {
+  const data = await kvGetJson<CronHealthRecord | null>(CRON_HEALTH_KEY, null);
+  return data && typeof data === "object" ? data : {};
+};
+
+export const recordServerCronTick = async (
+  source: "browser" | "external",
+  ranCount: number
+): Promise<void> => {
+  const nowMs = Date.now();
+  if (ranCount === 0 && nowMs - lastHealthWriteMs < 45_000) {
+    return;
+  }
+  lastHealthWriteMs = nowMs;
+  const nowIso = new Date(nowMs).toISOString();
+  const prev = await getServerCronHealth().catch(() => ({} as CronHealthRecord));
+  const next: CronHealthRecord = {
+    ...prev,
+    lastTickAt: nowIso,
+    lastSource: source,
+    lastRanCount: ranCount,
+    lastExternalTickAt:
+      source === "external" ? nowIso : prev.lastExternalTickAt,
+    lastBrowserTickAt:
+      source === "browser" ? nowIso : prev.lastBrowserTickAt,
+  };
+  await kvSetJson(CRON_HEALTH_KEY, next).catch(() => {});
+};

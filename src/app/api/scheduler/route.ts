@@ -3,6 +3,7 @@ import { isAdminRequest, unauthorized } from "@/lib/adminAuth";
 import {
   deleteServerSchedule,
   getAllServerSchedules,
+  getServerCronHealth,
   saveServerSchedule,
 } from "@/lib/serverStorage";
 import { ScheduledDailyTest } from "@/types";
@@ -137,8 +138,11 @@ const sanitizeSchedule = (
 
 export async function GET(req: NextRequest) {
   if (!isAdminRequest(req)) return unauthorized();
-  const schedules = await getAllServerSchedules();
-  return NextResponse.json({ ok: true, schedules });
+  const [schedules, cronHealth] = await Promise.all([
+    getAllServerSchedules(),
+    getServerCronHealth().catch(() => ({})),
+  ]);
+  return NextResponse.json({ ok: true, schedules, cronHealth });
 }
 
 export async function POST(req: NextRequest) {

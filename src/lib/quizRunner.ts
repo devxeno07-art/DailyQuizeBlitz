@@ -7,6 +7,7 @@ import {
   NEXT_POLL_GRACE_MS,
 } from "./telegramBotEngine";
 import { kvGetJson, kvSetJson } from "./kvStore";
+import { runDueSchedules } from "./scheduler";
 
 interface RunnerLease {
   runnerId: string;
@@ -213,6 +214,11 @@ export const runQuizAdvanceLoop = async (
           return 0;
         });
         finalizedTotal += fin;
+
+        // If a quiz just finished, immediately launch any queued scheduled test waiting for the group
+        if (fin > 0) {
+          await runDueSchedules(hostOrigin).catch(() => {});
+        }
 
         // Renew lease
         await kvSetJson(LEASE_KEY, {

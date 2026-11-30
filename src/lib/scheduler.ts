@@ -473,9 +473,17 @@ export const dispatchSchedule = async (
     }
 
     const now = new Date();
-    const { day } = getIstParts(now);
+    const { day, minutes: nowMinutes } = getIstParts(now);
+    const scheduledMinutes = parseScheduledTime(activeTarget.scheduledTime);
+    const isDueOrPastToday =
+      scheduledMinutes >= 0 && nowMinutes >= scheduledMinutes;
     activeTarget.lastRunAt = now.toISOString();
-    activeTarget.lastRunDay = day;
+    // Only mark today's scheduled slot completed if triggered by scheduler
+    // OR if the scheduled time has already arrived/passed; manual early testing
+    // earlier in the day must not cancel tonight's scheduled auto-test.
+    if (!options.force || isDueOrPastToday) {
+      activeTarget.lastRunDay = day;
+    }
     activeTarget.lastGeneratedCode = quiz.code;
 
     if (activeTarget.useSetProgression && quiz.setMeta) {
@@ -535,11 +543,17 @@ export const runDueSchedules = async (
     dispatched: [],
   };
 
-  // Only dispatch if current time is within a 45-minute window of the scheduled time.
-  // Prevents an 08:00 AM test created at night from backfilling and running at 11:00 PM!
-  const MAX_SCHEDULE_TOLERANCE_MINUTES = 45;
+  // Only dispatch if current time is within a 60-minute window of the scheduled time.
+  // Allows slightly delayed crons and queued same-slot tests to start cleanly
+  // while preventing morning tests from running late at night.
+  const MAX_SCHEDULE_TOLERANCE_MINUTES = 60;
 
-  for (const schedule of schedules) {
+  const sortedSchedules = [...schedules].sort(
+    (a, b) =>
+      parseScheduledTime(a.scheduledTime) - parseScheduledTime(b.scheduledTime)
+  );
+
+  for (const schedule of sortedSchedules) {
     if (!schedule.isActive) continue;
     const scheduledMinutes = parseScheduledTime(schedule.scheduledTime);
     if (scheduledMinutes < 0) {
@@ -609,15 +623,23 @@ export const getImminentScheduleWaitMs = async (): Promise<number> => {
   try {
     const schedules = await getAllServerSchedules();
     const { day, minutes, seconds } = getIstParts();
+    const tomorrowDay = getIstParts(new Date(Date.now() + 24 * 60 * 60 * 1000)).day;
     let minWaitMs = 0;
 
     for (const schedule of schedules) {
-      if (!schedule.isActive || schedule.lastRunDay === day) continue;
+      if (!schedule.isActive) continue;
       const scheduledMinutes = parseScheduledTime(schedule.scheduledTime);
       if (scheduledMinutes < 0) continue;
 
-      const diffMin = scheduledMinutes - minutes;
-      // Between 1 and 4 minutes away (e.g. tick at 12:56 -> test at 13:00)
+      const wrapsTomorrow = scheduledMinutes < minutes;
+      const targetDay = wrapsTomorrow ? tomorrowDay : day;
+      if (schedule.lastRunDay === targetDay) continue;
+
+      const diffMin = wrapsTomorrow
+        ? scheduledMinutes + 1440 - minutes
+        : scheduledMinutes - minutes;
+
+      // Between 1 and 4 minutes away (e.g. tick at 12:56 -> test at 13:00, or 23:57 -> 00:00)
       if (diffMin >= 1 && diffMin <= 4) {
         const waitMs = Math.max(1000, diffMin * 60_000 - seconds * 1000 + 800);
         if (minWaitMs === 0 || waitMs < minWaitMs) {
@@ -664,6 +686,7 @@ export const runUpcomingTestReminders =
       ]);
 
       const { day, minutes } = getIstParts();
+      const tomorrowDay = getIstParts(new Date(Date.now() + 24 * 60 * 60 * 1000)).day;
       const now = Date.now();
 
       // Group soonest upcoming pending schedule per targetGroupId
@@ -673,11 +696,17 @@ export const runUpcomingTestReminders =
       >();
 
       for (const s of schedules) {
-        if (!s.isActive || s.lastRunDay === day) continue;
+        if (!s.isActive) continue;
         const scheduledMinutes = parseScheduledTime(s.scheduledTime);
         if (scheduledMinutes < 0) continue;
 
-        const minutesLeft = scheduledMinutes - minutes;
+        const wrapsTomorrow = scheduledMinutes < minutes;
+        const targetDay = wrapsTomorrow ? tomorrowDay : day;
+        if (s.lastRunDay === targetDay) continue;
+
+        const minutesLeft = wrapsTomorrow
+          ? scheduledMinutes + 1440 - minutes
+          : scheduledMinutes - minutes;
         if (minutesLeft <= 0) continue;
 
         // Default reminder window: 60 minutes before scheduled time (0 = off)

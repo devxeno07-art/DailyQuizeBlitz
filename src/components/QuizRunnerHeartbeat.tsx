@@ -14,7 +14,7 @@ export function QuizRunnerHeartbeat() {
 
     const ping = () => {
       if (typeof document !== "undefined" && document.hidden) return;
-      fetch("/api/cron/tick", {
+      fetch("/api/cron/tick?source=browser", {
         method: "GET",
         cache: "no-store",
       }).catch(() => {});

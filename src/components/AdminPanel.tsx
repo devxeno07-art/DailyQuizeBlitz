@@ -295,6 +295,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [serverCommunityPapers, setServerCommunityPapers] = useState<Paper[]>([]);
   const [testSearchFilter, setTestSearchFilter] = useState("");
+  const [cronHealth, setCronHealth] = useState<{
+    lastTickAt?: string;
+    lastExternalTickAt?: string;
+    lastBrowserTickAt?: string;
+  } | null>(null);
+  const [copiedCronUrl, setCopiedCronUrl] = useState(false);
 
   // Test Set Manager State (Divide large tests like 500 MCQs into 30/40/50 sets & track progress)
   const [setManagerPaper, setSetManagerPaper] = useState<Paper | null>(null);
@@ -405,14 +411,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
     const loadServerData = async () => {
       try {
-        const [cfgRes, statsRes, schedules, serverPapers, usersRes, setsRes] = await Promise.all([
+        const [cfgRes, statsRes, schedRes, serverPapers, usersRes, setsRes] = await Promise.all([
           fetch("/api/telegram/config", { cache: "no-store" }),
           fetch("/api/admin/stats", { cache: "no-store" }),
-          fetchServerScheduledTests().catch(() => [] as ScheduledDailyTest[]),
+          fetch("/api/scheduler", { cache: "no-store" }).catch(() => null),
           fetchCommunityPapersSummary().catch(() => [] as Paper[]),
           fetch("/api/users", { cache: "no-store" }).catch(() => null),
           fetch("/api/papers/sets", { cache: "no-store" }).catch(() => null),
         ]);
+        const schedJson = schedRes && schedRes.ok ? await schedRes.json().catch(() => null) : null;
+        const schedules: ScheduledDailyTest[] = Array.isArray(schedJson?.schedules)
+          ? schedJson.schedules
+          : await fetchServerScheduledTests().catch(() => [] as ScheduledDailyTest[]);
+        if (schedJson?.cronHealth) {
+          setCronHealth(schedJson.cronHealth);
+        }
 
         if (!active) return;
 
@@ -1877,12 +1890,76 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
                 </div>
 
-                <div className="p-3 rounded-xl bg-purple-50 border border-purple-200 text-[11px] text-purple-900 flex items-start gap-2">
-                  <Clock className="w-4 h-4 text-purple-600 flex-shrink-0 mt-0.5" />
-                  <span>
-                    આ શેડ્યુલ્સ સર્વર પર સેવ થાય છે અને <code className="bg-white/70 px-1 rounded">/api/cron/tick</code> દ્વારા આપોઆપ ચાલે છે (Vercel Cron અથવા લોકલ બોટ ડેમોન). એડમિન પેનલ ખુલ્લી હોવી જરૂરી નથી.
-                  </span>
-                </div>
+                {(() => {
+                  const extAt = cronHealth?.lastExternalTickAt
+                    ? new Date(cronHealth.lastExternalTickAt).getTime()
+                    : 0;
+                  const extAgeMin = extAt ? Math.round((Date.now() - extAt) / 60000) : null;
+                  const isExternalHealthy = extAgeMin !== null && extAgeMin <= 6;
+                  const tickUrl =
+                    typeof window !== "undefined"
+                      ? `${window.location.origin}/api/cron/tick`
+                      : "https://dailyquizeblitz.vercel.app/api/cron/tick";
+
+                  return (
+                    <div
+                      className={`p-3.5 rounded-2xl border text-[11px] space-y-2 ${
+                        isExternalHealthy
+                          ? "bg-emerald-50 border-emerald-200 text-emerald-950"
+                          : "bg-amber-50 border-amber-300 text-amber-950"
+                      }`}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-start gap-2">
+                          <Clock
+                            className={`w-4 h-4 flex-shrink-0 mt-0.5 ${
+                              isExternalHealthy ? "text-emerald-600" : "text-amber-600"
+                            }`}
+                          />
+                          <div>
+                            <div className="font-bold text-xs">
+                              {isExternalHealthy
+                                ? `✅ 24/7 Server Auto-Cron સક્રિય છે (છેલ્લું ચેક: ${extAgeMin} મિનિટ પહેલા)`
+                                : `⚠️ External 24/7 Auto-Cron બંધ/ધીમું છે ${
+                                    extAgeMin !== null
+                                      ? `(છેલ્લું server cron: ${extAgeMin} મિનિટ પહેલા)`
+                                      : "(હજુ સુધી 1-min external cron જોડાયેલ નથી)"
+                                  }`}
+                            </div>
+                            <p className="text-[11px] opacity-90 mt-0.5">
+                              GitHub Actions ફ્રી ક્રોન ઘણીવાર 4-6 કલાક મોડું ચાલે છે, જેથી બંધ મોબાઈલે ટેસ્ટ ચૂકી જાય છે. બધા જ ટેસ્ટ રોજ <strong>બરાબર સમયસર (00:00, 07:30, 09:00, 11:00, 13:00, 15:00, 21:00)</strong> ચાલે તે માટે ફ્રી <strong>cron-job.org</strong> પર <strong>Every 1 minute</strong> આ URL સેટ કરો:
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(tickUrl);
+                            setCopiedCronUrl(true);
+                            setTimeout(() => setCopiedCronUrl(false), 2000);
+                          }}
+                          className="h-9 px-3 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 font-mono font-bold text-[11px] inline-flex items-center gap-1.5 shrink-0 shadow-xs"
+                        >
+                          {copiedCronUrl ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              <span>URL કોપી થઈ!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 text-indigo-600" />
+                              <span>Cron URL કોપી કરો</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div className="font-mono text-[10px] bg-white/80 px-2.5 py-1.5 rounded-lg border border-black/10 break-all">
+                        GET {tickUrl}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Last Dispatched Banner */}
                 {lastDispatchedQuiz && (
@@ -3044,6 +3121,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               >
                                 {s.isActive ? "● સક્રિય (Daily Active)" : "○ થોભાવેલ (Paused)"}
                               </span>
+                              {(() => {
+                                const todayIst = new Intl.DateTimeFormat("en-CA", {
+                                  timeZone: "Asia/Kolkata",
+                                  year: "numeric",
+                                  month: "2-digit",
+                                  day: "2-digit",
+                                }).format(new Date());
+                                const ranToday = s.lastRunDay === todayIst;
+                                return (
+                                  <span
+                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                      ranToday
+                                        ? "bg-teal-50 text-teal-800 border-teal-200"
+                                        : "bg-amber-50 text-amber-800 border-amber-200"
+                                    }`}
+                                  >
+                                    {ranToday ? "✅ આજે ચાલી ગયું" : "⏳ આજે બાકી"}
+                                  </span>
+                                );
+                              })()}
                             </div>
 
                             <div className="text-xs text-slate-500 flex items-center gap-3 flex-wrap">

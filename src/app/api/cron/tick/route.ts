@@ -12,6 +12,7 @@ import {
 } from "@/lib/scheduler";
 import { acquireRedisLock } from "@/lib/kvStore";
 import { triggerQuizRunner, safeWaitUntil } from "@/lib/quizRunner";
+import { recordServerCronTick } from "@/lib/serverStorage";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -21,6 +22,9 @@ export const maxDuration = 300;
 // and frontend heartbeats. Protected against duplicate execution by distributed Redis locks.
 const runTick = async (req: NextRequest) => {
   const origin = req.nextUrl?.origin;
+  const sourceParam = req.nextUrl?.searchParams.get("source");
+  const source: "browser" | "external" =
+    sourceParam === "browser" ? "browser" : "external";
 
   const advanced = await advanceQuizSessions().catch((err) => {
     console.warn("[cron] advance failed:", err);
@@ -71,6 +75,7 @@ const runTick = async (req: NextRequest) => {
 
   // Keep autonomous background runner active if there are any active sessions
   safeWaitUntil(triggerQuizRunner(origin));
+  safeWaitUntil(recordServerCronTick(source, schedules.ran || 0));
 
   return NextResponse.json({
     ok: true,
