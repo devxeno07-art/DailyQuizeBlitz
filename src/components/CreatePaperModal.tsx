@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { Paper, Question } from "@/types";
 import { savePaper, generateTestCode } from "@/lib/storage";
@@ -10,6 +10,7 @@ interface CreatePaperModalProps {
   isOpen: boolean;
   onClose: () => void;
   onCreated: (paper: Paper) => void;
+  defaultCategory?: string;
 }
 
 const CATEGORIES = [
@@ -26,16 +27,23 @@ export const CreatePaperModal: React.FC<CreatePaperModalProps> = ({
   isOpen,
   onClose,
   onCreated,
+  defaultCategory,
 }) => {
   const { user } = useAuth();
   const [title, setTitle] = useState("");
   const [subject, setSubject] = useState("");
-  const [category, setCategory] = useState(CATEGORIES[0]);
+  const [category, setCategory] = useState(defaultCategory || CATEGORIES[0]);
   const [targetQuestions, setTargetQuestions] = useState(50);
   const [timeLimitMinutes, setTimeLimitMinutes] = useState(60);
   const [description, setDescription] = useState("");
   const [includeSamples, setIncludeSamples] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setCategory(defaultCategory || CATEGORIES[0]);
+    }
+  }, [isOpen, defaultCategory]);
 
   if (!isOpen || !user) return null;
 

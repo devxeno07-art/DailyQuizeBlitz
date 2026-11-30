@@ -1037,6 +1037,22 @@ const sendPollForQuestion = async (
   const timePerQuestion = getSessionTimePerQuestion(session);
   const questionText = formatPollQuestion(question.questionText, index, total);
 
+  // If the MCQ includes optional extra Reasoning/Passage context, send it right
+  // before the poll so Telegram's 300-char poll limit doesn't cut off statements/puzzles.
+  const extraPassage = String(question.passageText || "").trim();
+  const prevExtraPassage =
+    index > 0
+      ? String(session.quiz.questions[index - 1]?.passageText || "").trim()
+      : "";
+  if (extraPassage && (index === 0 || extraPassage !== prevExtraPassage)) {
+    await sendMessage(
+      ctx,
+      `🧠 <b>પ્રશ્ન ${index + 1} માટે વધારાની માહિતી / રીઝનિંગ સંદર્ભ:</b>\n\n${escapeHtml(
+        truncate(extraPassage, 3500)
+      )}`
+    );
+  }
+
   const result = await callTelegram(ctx.token, "sendPoll", {
     chat_id: ctx.chatId,
     question: questionText,

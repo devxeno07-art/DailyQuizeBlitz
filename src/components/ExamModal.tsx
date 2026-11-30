@@ -1022,9 +1022,17 @@ export const ExamModal: React.FC<ExamModalProps> = ({ paper, isOpen, onClose }) 
                         <span className="px-1.5 h-5 rounded-md bg-white border border-slate-200 font-bold text-[10px] flex items-center justify-center flex-shrink-0">
                           {displayQNum}
                         </span>
-                        <span className="font-bold text-slate-900 text-xs sm:text-sm">
-                          {q.questionText}
-                        </span>
+                        <div className="space-y-1.5 min-w-0 flex-1">
+                          {q.passageText && (
+                            <div className="p-2 rounded-xl bg-indigo-50/70 border border-indigo-200 text-[11px] text-indigo-950 whitespace-pre-line leading-relaxed">
+                              <strong className="text-indigo-700 mr-1">🧠 વધારાની માહિતી:</strong>
+                              {q.passageText}
+                            </div>
+                          )}
+                          <span className="font-bold text-slate-900 text-xs sm:text-sm block">
+                            {q.questionText}
+                          </span>
+                        </div>
                       </div>
                       <span
                         className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase flex-shrink-0 ${
@@ -1099,6 +1107,14 @@ export const ExamModal: React.FC<ExamModalProps> = ({ paper, isOpen, onClose }) 
 
               {currentQ ? (
                 <div className="space-y-4">
+                  {currentQ.passageText && (
+                    <div className="p-3.5 rounded-2xl bg-indigo-50/80 border border-indigo-200 text-xs sm:text-sm text-indigo-950 whitespace-pre-line leading-relaxed">
+                      <div className="font-bold text-indigo-800 mb-1 flex items-center gap-1.5 text-xs">
+                        <span>🧠 રીઝનિંગ / વધારાની માહિતી (Context)</span>
+                      </div>
+                      {currentQ.passageText}
+                    </div>
+                  )}
                   <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
                     <p className="text-sm sm:text-base font-bold text-slate-900 leading-relaxed">
                       {currentQ.questionText}

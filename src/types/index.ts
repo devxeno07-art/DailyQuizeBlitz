@@ -13,6 +13,7 @@ export interface Question {
   id: string;
   paperId: string;
   questionNumber: number;
+  passageText?: string; // Optional extra reasoning/comprehension passage attached to this MCQ
   questionText: string;
   options: string[]; // typically 4 or 5 options
   correctAnswer: number; // 0 for A, 1 for B, 2 for C, 3 for D, 4 for E
@@ -242,6 +243,7 @@ export interface ServerOverviewStats {
 export interface UserMistakeQuestion {
   questionId: string;
   questionNumber: number;
+  passageText?: string;
   questionText: string;
   options: string[];
   correctAnswer: number;

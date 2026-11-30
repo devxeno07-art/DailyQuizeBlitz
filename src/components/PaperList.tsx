@@ -37,12 +37,25 @@ import {
 
 interface PaperListProps {
   onSelectPaper: (paper: Paper) => void;
-  onOpenCreate: () => void;
+  onOpenCreate: (defaultCategory?: string) => void;
   onTakeTest: (paper: Paper) => void;
   onExport: (paper: Paper) => void;
   onOpenTelegramQuiz?: (paper: Paper) => void;
   onOpenLeaderboard?: (paper: Paper) => void;
 }
+
+const isGsrtcPaper = (p: Paper): boolean => {
+  const cat = (p.category || "").toLowerCase();
+  const title = (p.title || "").toLowerCase();
+  const subj = (p.subject || "").toLowerCase();
+  const code = (p.testCode || "").toUpperCase();
+  return (
+    cat.includes("gsrtc") ||
+    title.includes("gsrtc") ||
+    subj.includes("gsrtc") ||
+    code.startsWith("GSRTC")
+  );
+};
 
 export const PaperList: React.FC<PaperListProps> = ({
   onSelectPaper,
@@ -53,7 +66,8 @@ export const PaperList: React.FC<PaperListProps> = ({
   onOpenLeaderboard,
 }) => {
   const { user, papers } = useAuth();
-  const [paperScope, setPaperScope] = useState<"my" | "community" | "all">("all");
+  const [paperScope, setPaperScope] = useState<"my" | "community" | "all" | "gsrtc">("all");
+  const [startingGsrtcMix, setStartingGsrtcMix] = useState(false);
   const [communityPapers, setCommunityPapers] = useState<Paper[]>([]);
   const [loadingCommunity, setLoadingCommunity] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
@@ -112,14 +126,68 @@ export const PaperList: React.FC<PaperListProps> = ({
       )
   );
 
+  const gsrtcAllPapers = [...myPapers, ...communityOnlyPapers].filter(isGsrtcPaper);
+
   let activePapers: Paper[] = [];
   if (paperScope === "my") {
     activePapers = myPapers;
   } else if (paperScope === "community") {
     activePapers = communityOnlyPapers;
+  } else if (paperScope === "gsrtc") {
+    activePapers = gsrtcAllPapers;
   } else {
     activePapers = [...myPapers, ...communityOnlyPapers];
   }
+
+  const getQCount = (p: Paper) => p.questions?.length || p.questionCount || 0;
+  const gsrtcTotalQuestions = gsrtcAllPapers.reduce((sum, p) => sum + getQCount(p), 0);
+
+  const handleStartAllGsrtcTest = async () => {
+    if (startingGsrtcMix || gsrtcAllPapers.length === 0) return;
+    setStartingGsrtcMix(true);
+    try {
+      const fullList = await Promise.all(gsrtcAllPapers.map((p) => fetchFullPaper(p)));
+      const seenText = new Set<string>();
+      const combinedQs: Question[] = [];
+      for (const fp of fullList) {
+        for (const q of fp.questions || []) {
+          const key = (q.questionText || "").toLowerCase().trim();
+          if (!key || seenText.has(key)) continue;
+          seenText.add(key);
+          combinedQs.push(q);
+        }
+      }
+      if (combinedQs.length === 0) {
+        alert("GSRTC વિભાગમાં હજુ કોઈ પ્રશ્ન ઉમેરેલ નથી.");
+        return;
+      }
+      // Shuffle combined GSRTC questions cleanly
+      const shuffled = [...combinedQs].sort(() => Math.random() - 0.5).map((q, i) => ({
+        ...q,
+        questionNumber: i + 1,
+      }));
+      const now = new Date().toISOString();
+      const virtualPaper: Paper = {
+        id: `gsrtc_mix_${Date.now()}`,
+        userId: user.id,
+        userName: user.name,
+        title: `🚌 GSRTC સંપૂર્ણ મેગા મોક ટેસ્ટ (${shuffled.length} MCQs)`,
+        subject: "GSRTC સ્પેશિયલ (All Topics)",
+        category: "GSRTC સ્પેશિયલ",
+        targetQuestions: shuffled.length,
+        questionCount: shuffled.length,
+        timeLimitMinutes: Math.max(15, Math.ceil((shuffled.length * 45) / 60)),
+        isPublic: false,
+        testCode: "GSRTC-ALL",
+        questions: shuffled,
+        createdAt: now,
+        updatedAt: now,
+      };
+      onTakeTest(virtualPaper);
+    } finally {
+      setStartingGsrtcMix(false);
+    }
+  };
 
   const filteredPapers = activePapers.filter((paper) => {
     const term = searchTerm.toLowerCase();
@@ -136,7 +204,6 @@ export const PaperList: React.FC<PaperListProps> = ({
     return matchesSearch && matchesCategory;
   });
 
-  const getQCount = (p: Paper) => p.questions?.length || p.questionCount || 0;
   const totalQuestions = myPapers.reduce((sum, p) => sum + getQCount(p), 0);
   const categories = [
     "all",
@@ -346,7 +413,7 @@ export const PaperList: React.FC<PaperListProps> = ({
             </div>
 
             <button
-              onClick={onOpenCreate}
+              onClick={() => onOpenCreate(paperScope === "gsrtc" ? "GSRTC સ્પેશિયલ" : undefined)}
               className="hidden sm:flex items-center space-x-1.5 px-4 py-2.5 rounded-xl bg-white text-brand-700 font-bold text-xs shadow-md hover:bg-indigo-50 transition-all transform active:scale-95"
             >
               <Plus className="w-4 h-4" />
@@ -374,18 +441,18 @@ export const PaperList: React.FC<PaperListProps> = ({
         <div className="absolute -right-12 -bottom-12 w-48 h-48 bg-white/5 rounded-full blur-2xl pointer-events-none"></div>
       </div>
 
-      {/* Scope Selector: My Papers vs Community Tests */}
+      {/* Scope Selector: My Papers / Community / All / GSRTC */}
       <div className="flex items-center justify-between gap-2 pb-1">
-        <div className="flex-1 grid grid-cols-3 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-xl min-w-0">
+        <div className="flex-1 grid grid-cols-4 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-xl min-w-0">
           <button
             onClick={() => setPaperScope("my")}
-            className={`h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap min-w-0 ${
+            className={`h-9 px-1.5 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap min-w-0 ${
               paperScope === "my"
                 ? "bg-white text-brand-700 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5 flex-shrink-0 hidden xs:inline" />
+            <BookOpen className="w-3.5 h-3.5 flex-shrink-0 hidden sm:inline" />
             <span className="truncate">મારા</span>
             <span
               className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono flex-shrink-0 ${
@@ -400,13 +467,13 @@ export const PaperList: React.FC<PaperListProps> = ({
 
           <button
             onClick={() => setPaperScope("community")}
-            className={`h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap min-w-0 ${
+            className={`h-9 px-1.5 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap min-w-0 ${
               paperScope === "community"
                 ? "bg-white text-indigo-700 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <Globe className="w-3.5 h-3.5 text-indigo-600 flex-shrink-0 hidden xs:inline" />
+            <Globe className="w-3.5 h-3.5 text-indigo-600 flex-shrink-0 hidden sm:inline" />
             <span className="truncate">કમ્યુનિટી</span>
             <span
               className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono flex-shrink-0 ${
@@ -421,13 +488,13 @@ export const PaperList: React.FC<PaperListProps> = ({
 
           <button
             onClick={() => setPaperScope("all")}
-            className={`h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap min-w-0 ${
+            className={`h-9 px-1.5 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap min-w-0 ${
               paperScope === "all"
                 ? "bg-white text-slate-900 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <Users className="w-3.5 h-3.5 text-slate-600 flex-shrink-0 hidden xs:inline" />
+            <Users className="w-3.5 h-3.5 text-slate-600 flex-shrink-0 hidden sm:inline" />
             <span className="truncate">બધા</span>
             <span
               className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono flex-shrink-0 ${
@@ -437,6 +504,29 @@ export const PaperList: React.FC<PaperListProps> = ({
               }`}
             >
               {myPapers.length + communityOnlyPapers.length}
+            </span>
+          </button>
+
+          <button
+            onClick={() => {
+              setPaperScope("gsrtc");
+              setSelectedCategory("all");
+            }}
+            className={`h-9 px-1.5 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap min-w-0 ${
+              paperScope === "gsrtc"
+                ? "bg-emerald-600 text-white shadow-sm"
+                : "text-emerald-800 bg-emerald-50/70 hover:bg-emerald-100"
+            }`}
+          >
+            <span className="truncate">🚌 GSRTC</span>
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono flex-shrink-0 ${
+                paperScope === "gsrtc"
+                  ? "bg-white/20 text-white"
+                  : "bg-emerald-200/80 text-emerald-900"
+              }`}
+            >
+              {gsrtcAllPapers.length}
             </span>
           </button>
         </div>
@@ -455,6 +545,48 @@ export const PaperList: React.FC<PaperListProps> = ({
         </button>
       </div>
 
+      {/* Dedicated GSRTC Section Header */}
+      {paperScope === "gsrtc" && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-700 text-white shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="inline-flex items-center gap-1.5 bg-white/15 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider">
+              <span>🚌 GSRTC સ્પેશિયલ વિભાગ</span>
+            </div>
+            <h3 className="font-black text-base sm:text-lg mt-1">
+              GSRTC Question Bank & Live Mock Tests
+            </h3>
+            <p className="text-xs text-emerald-100 mt-0.5">
+              કુલ <strong>{gsrtcAllPapers.length}</strong> GSRTC પેપર્સ •{" "}
+              <strong>{gsrtcTotalQuestions}</strong> MCQs ઉપલબ્ધ છે. અહીંથી પ્રશ્નો ઉમેરો અને તરત જ ટેસ્ટ આપો!
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenCreate("GSRTC સ્પેશિયલ")}
+              className="h-10 px-3.5 rounded-xl bg-white text-emerald-800 hover:bg-emerald-50 font-bold text-xs shadow-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>GSRTC પ્રશ્નો ઉમેરો</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleStartAllGsrtcTest}
+              disabled={startingGsrtcMix || gsrtcTotalQuestions === 0}
+              className="h-10 px-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs shadow-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+            >
+              {startingGsrtcMix ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <PlayCircle className="w-4 h-4" />
+              )}
+              <span>{startingGsrtcMix ? "લોડ થાય છે..." : "બધા GSRTC ટેસ્ટ આપો"}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Search & Category Filter Bar */}
       <div className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -470,7 +602,7 @@ export const PaperList: React.FC<PaperListProps> = ({
           </div>
 
           <button
-            onClick={onOpenCreate}
+            onClick={() => onOpenCreate(paperScope === "gsrtc" ? "GSRTC સ્પેશિયલ" : undefined)}
             className="sm:hidden h-10 flex items-center space-x-1 px-3.5 rounded-xl bg-brand-600 text-white font-bold text-xs shadow-sm whitespace-nowrap flex-shrink-0"
           >
             <Plus className="w-4 h-4" />
@@ -584,7 +716,7 @@ export const PaperList: React.FC<PaperListProps> = ({
                 </button>
               )}
               <button
-                onClick={onOpenCreate}
+                onClick={() => onOpenCreate(paperScope === "gsrtc" ? "GSRTC સ્પેશિયલ" : undefined)}
                 className="h-10 inline-flex items-center space-x-1.5 px-5 rounded-xl bg-brand-600 text-white font-bold text-xs shadow-md shadow-brand-500/20 hover:bg-brand-700"
               >
                 <Plus className="w-4 h-4" />
@@ -830,7 +962,7 @@ export const PaperList: React.FC<PaperListProps> = ({
 
       {/* Mobile Floating Action Button */}
       <button
-        onClick={onOpenCreate}
+        onClick={() => onOpenCreate(paperScope === "gsrtc" ? "GSRTC સ્પેશિયલ" : undefined)}
         className="fixed bottom-6 right-6 z-30 sm:hidden w-14 h-14 rounded-full bg-gradient-to-r from-brand-600 to-indigo-600 text-white shadow-float flex items-center justify-center transform active:scale-95 transition-all"
         aria-label="નવું પેપર બનાવો"
       >

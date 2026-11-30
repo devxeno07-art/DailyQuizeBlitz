@@ -85,6 +85,9 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
   // Editor Form State
   const [isEditingQuestion, setIsEditingQuestion] = useState(false);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [passageText, setPassageText] = useState("");
+  const [showExtraPassage, setShowExtraPassage] = useState(false);
+  const [keepPassageOnNext, setKeepPassageOnNext] = useState(false);
   const [qText, setQText] = useState("");
   const [optA, setOptA] = useState("");
   const [optB, setOptB] = useState("");
@@ -209,8 +212,11 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
   };
 
   // Open Form for New Question
-  const handleOpenNewQuestion = () => {
+  const handleOpenNewQuestion = (preservedPassage = "") => {
     setEditingIndex(null);
+    const initialPassage = preservedPassage.trim();
+    setPassageText(initialPassage);
+    setShowExtraPassage(Boolean(initialPassage));
     setQText("");
     setOptA("");
     setOptB("");
@@ -231,6 +237,9 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
   const handleEditQuestion = (index: number) => {
     const q = questions[index];
     setEditingIndex(index);
+    setPassageText(q.passageText || "");
+    setShowExtraPassage(Boolean(q.passageText?.trim()));
+    setKeepPassageOnNext(false);
     setQText(q.questionText);
     setOptA(q.options[0] || "");
     setOptB(q.options[1] || "");
@@ -264,10 +273,12 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
     if (hasOptE && optE.trim()) optionsList.push(optE.trim());
 
     const updatedQuestions = [...questions];
+    const cleanPassage = passageText.trim() || undefined;
 
     if (editingIndex !== null) {
       updatedQuestions[editingIndex] = {
         ...updatedQuestions[editingIndex],
+        passageText: cleanPassage,
         questionText: qText.trim(),
         options: optionsList,
         correctAnswer: Math.min(correctAnswer, optionsList.length - 1),
@@ -279,6 +290,7 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
         id: `q_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         paperId: paper.id,
         questionNumber: questions.length + 1,
+        passageText: cleanPassage,
         questionText: qText.trim(),
         options: optionsList,
         correctAnswer: Math.min(correctAnswer, optionsList.length - 1),
@@ -295,7 +307,7 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
     persistChanges(indexed);
 
     if (addAnother) {
-      handleOpenNewQuestion();
+      handleOpenNewQuestion(keepPassageOnNext ? passageText : "");
     } else {
       setIsEditingQuestion(false);
       setEditingIndex(null);
@@ -634,6 +646,55 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
             </button>
           </div>
 
+          {/* Optional Extra Passage / Reasoning Context */}
+          <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setShowExtraPassage((prev) => !prev)}
+                className="text-xs font-bold text-indigo-800 hover:text-indigo-950 flex items-center gap-1.5"
+              >
+                <span>🧠 રીઝનિંગ / વધારાની માહિતી ઉમેરો (Optional Extra Text / Passage)</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">
+                  {showExtraPassage ? "છુપાવો ▲" : "+ ઉમેરો ▼"}
+                </span>
+              </button>
+              {passageText.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPassageText("");
+                    setKeepPassageOnNext(false);
+                  }}
+                  className="text-[11px] font-semibold text-rose-600 hover:underline"
+                >
+                  સાફ કરો
+                </button>
+              )}
+            </div>
+
+            {showExtraPassage && (
+              <div className="space-y-2 pt-1">
+                <textarea
+                  rows={3}
+                  value={passageText}
+                  onChange={(e) => setPassageText(e.target.value)}
+                  placeholder="દા.ત. રીઝનિંગ પઝલ, બેઠક વ્યવસ્થા, ફકરો અથવા વધારાની સૂચના જે આ પ્રશ્ન સાથે મોકલવી હોય... (સંપૂર્ણપણે Optional છે)"
+                  className="w-full p-2.5 rounded-xl border border-indigo-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-xs sm:text-sm text-slate-900 leading-relaxed resize-y"
+                />
+                <label className="inline-flex items-center gap-2 text-[11px] font-medium text-indigo-900 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={keepPassageOnNext}
+                    onChange={(e) => setKeepPassageOnNext(e.target.checked)}
+                    className="rounded accent-indigo-600"
+                  />
+                  <span>'સેવ કરો અને નવો પ્રશ્ન' દબાવતી વખતે આ જ માહિતી આગલા પ્રશ્નમાં રાખો (પઝલ / ફકરા માટે)</span>
+                </label>
+              </div>
+            )}
+          </div>
+
           {/* Question Textarea */}
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -859,7 +920,7 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
 
           {isOwner && (
             <button
-              onClick={handleOpenNewQuestion}
+              onClick={() => handleOpenNewQuestion()}
               className="h-10 flex items-center space-x-1 px-3.5 rounded-xl bg-brand-600 text-white font-bold text-xs shadow-sm hover:bg-brand-700 whitespace-nowrap flex-shrink-0"
             >
               <Plus className="w-4 h-4" />
@@ -887,7 +948,7 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
             {isOwner && (
               <div className="grid grid-cols-2 sm:flex items-center justify-center gap-2 max-w-xs sm:max-w-none mx-auto">
                 <button
-                  onClick={handleOpenNewQuestion}
+                  onClick={() => handleOpenNewQuestion()}
                   className="h-10 px-4 rounded-xl bg-brand-600 text-white font-bold text-xs shadow-sm hover:bg-brand-700 flex items-center justify-center space-x-1"
                 >
                   <Plus className="w-4 h-4" />
@@ -917,9 +978,17 @@ export const PaperEditor: React.FC<PaperEditorProps> = ({
                     <span className="w-6 h-6 rounded-lg bg-brand-100 text-brand-700 font-bold text-xs flex items-center justify-center flex-shrink-0 mt-0.5">
                       {q.questionNumber || index + 1}
                     </span>
-                    <p className="text-sm font-bold text-slate-900 leading-snug break-words">
-                      {q.questionText}
-                    </p>
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      {q.passageText && (
+                        <div className="p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200/80 text-xs text-indigo-950 whitespace-pre-line leading-relaxed">
+                          <span className="font-bold text-indigo-700 mr-1">🧠 વધારાની માહિતી:</span>
+                          {q.passageText}
+                        </div>
+                      )}
+                      <p className="text-sm font-bold text-slate-900 leading-snug break-words">
+                        {q.questionText}
+                      </p>
+                    </div>
                   </div>
 
                   {/* Ordering & Actions (Owner Only — uniform w-8 h-8 buttons) */}

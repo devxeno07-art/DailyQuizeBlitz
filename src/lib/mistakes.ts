@@ -74,6 +74,7 @@ export const extractUserMistakesFromSession = (
       mistakes.push({
         questionId: q.id || `q_${poll.questionIndex}`,
         questionNumber: poll.questionIndex + 1,
+        passageText: q.passageText || undefined,
         questionText: String(q.questionText || ""),
         options: Array.isArray(q.options) ? q.options : [],
         correctAnswer,

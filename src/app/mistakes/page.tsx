@@ -345,6 +345,13 @@ function MistakesContent() {
                       </span>
                     </div>
 
+                    {m.passageText && (
+                      <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 text-xs text-indigo-950 whitespace-pre-line leading-relaxed">
+                        <strong className="text-indigo-800 mr-1">🧠 વધારાની માહિતી:</strong>
+                        {m.passageText}
+                      </div>
+                    )}
+
                     <p className="text-sm font-bold text-slate-900 leading-relaxed">
                       {m.questionText}
                     </p>
@@ -415,6 +422,13 @@ function MistakesContent() {
                     style={{ width: `${((qIndex + 1) / totalMistakes) * 100}%` }}
                   />
                 </div>
+
+                {currentMistake.passageText && (
+                  <div className="p-3.5 rounded-2xl bg-indigo-50/80 border border-indigo-200 text-xs sm:text-sm text-indigo-950 whitespace-pre-line leading-relaxed">
+                    <strong className="text-indigo-800 mr-1">🧠 વધારાની માહિતી / સંદર્ભ:</strong>
+                    {currentMistake.passageText}
+                  </div>
+                )}
 
                 <h3 className="text-base font-bold text-slate-900 leading-relaxed">
                   {currentMistake.questionText}

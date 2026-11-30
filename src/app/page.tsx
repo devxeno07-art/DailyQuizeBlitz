@@ -41,6 +41,7 @@ export default function Home() {
 
   // Modals State
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createDefaultCategory, setCreateDefaultCategory] = useState<string | undefined>(undefined);
   const [examModalOpen, setExamModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
@@ -203,7 +204,10 @@ export default function Home() {
             ) : (
               <PaperList
                 onSelectPaper={handleSelectPaper}
-                onOpenCreate={() => setCreateModalOpen(true)}
+                onOpenCreate={(defaultCat) => {
+                  setCreateDefaultCategory(defaultCat);
+                  setCreateModalOpen(true);
+                }}
                 onTakeTest={handleTakeTest}
                 onExport={handleOpenExport}
                 onOpenTelegramQuiz={(paper) => handleOpenTelegram(paper)}
@@ -217,7 +221,11 @@ export default function Home() {
       {/* Modals */}
       <CreatePaperModal
         isOpen={createModalOpen}
-        onClose={() => setCreateModalOpen(false)}
+        defaultCategory={createDefaultCategory}
+        onClose={() => {
+          setCreateModalOpen(false);
+          setCreateDefaultCategory(undefined);
+        }}
         onCreated={(newPaper) => setSelectedPaper(newPaper)}
       />
 

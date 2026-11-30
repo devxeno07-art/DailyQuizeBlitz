@@ -44,6 +44,12 @@ export const PrintableView: React.FC<PrintableViewProps> = ({ paper }) => {
       <div className="space-y-4">
         {questions.map((q, idx) => (
           <div key={idx} className="avoid-break space-y-1.5 pb-2 border-b border-dotted border-slate-300">
+            {q.passageText && (
+              <div className="p-2 rounded bg-slate-50 border border-slate-300 text-xs whitespace-pre-line">
+                <strong className="mr-1">સંદર્ભ / વધારાની માહિતી:</strong>
+                {q.passageText}
+              </div>
+            )}
             <div className="font-bold text-sm">
               <span>{idx + 1}. </span>
               <span>{q.questionText}</span>

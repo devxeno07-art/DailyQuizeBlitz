@@ -1,6 +1,7 @@
 import { Question } from "@/types";
 
 export interface ParsedMCQ {
+  passageText?: string;
   questionText: string;
   options: string[];
   correctAnswer: number; // 0 for A, 1 for B, 2 for C, 3 for D, 4 for E
@@ -32,7 +33,12 @@ export const parseBulkMCQs = (rawText: string, paperId: string = "", startingInd
   // Pattern for explanation lines: Exp: ..., Explanation: ..., સમજૂતી: ..., વિગત: ...
   const explanationRegex = /^(?:(?:Exp(?:lanation)?|સમજૂતી|વિગત|વિશેષ|Note|Explanation\/Reason)\s*[\:\-\=]\s*)(.*)/i;
 
+  // Pattern for optional extra reasoning/passage context lines: Passage: ..., Context: ..., સંદર્ભ: ..., સૂચના: ..., ફકરો: ...
+  const passageRegex = /^(?:(?:Passage|Context|Reasoning|Direction|સંદર્ભ|સૂચના|ફકરો|વધારાની\s*માહિતી)\s*[\:\-\=]\s*)(.*)/i;
+
   let currentQuestion: Partial<ParsedMCQ> | null = null;
+  let pendingPassage = "";
+  let isCollectingPassage = false;
   let currentOptions: string[] = [];
   let isCollectingExplanation = false;
 
@@ -58,10 +64,12 @@ export const parseBulkMCQs = (rawText: string, paperId: string = "", startingInd
       }
 
       const qNum = startingIndex + results.length;
+      const effectivePassage = currentQuestion.passageText?.trim() || undefined;
       results.push({
         id: `q_${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${qNum}`,
         paperId: paperId,
         questionNumber: qNum,
+        passageText: effectivePassage,
         questionText: currentQuestion.questionText.trim(),
         options: finalOptions,
         correctAnswer: currentQuestion.correctAnswer ?? 0,
@@ -75,10 +83,27 @@ export const parseBulkMCQs = (rawText: string, paperId: string = "", startingInd
     currentQuestion = null;
     currentOptions = [];
     isCollectingExplanation = false;
+    isCollectingPassage = false;
   };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+
+    // 0. Check if line begins an optional Passage / Context block before a question
+    const passMatch = line.match(passageRegex);
+    if (passMatch) {
+      if (currentQuestion && currentOptions.length === 0) {
+        currentQuestion.passageText = (currentQuestion.passageText ? currentQuestion.passageText + "\n" : "") + passMatch[1];
+      } else {
+        if (currentQuestion && currentOptions.length > 0) {
+          commitCurrentQuestion();
+        }
+        pendingPassage = passMatch[1].trim();
+      }
+      isCollectingPassage = true;
+      isCollectingExplanation = false;
+      continue;
+    }
 
     // 1. Check if line is an answer definition (e.g. Ans: D)
     const ansMatch = line.match(answerRegex);
@@ -107,12 +132,20 @@ export const parseBulkMCQs = (rawText: string, paperId: string = "", startingInd
       commitCurrentQuestion();
 
       currentQuestion = {
+        passageText: pendingPassage || undefined,
         questionText: qMatch[1]?.trim() || line,
         options: [],
         correctAnswer: 0,
         explanation: "",
       };
+      pendingPassage = "";
+      isCollectingPassage = false;
       isCollectingExplanation = false;
+      continue;
+    }
+
+    if (isCollectingPassage && !currentQuestion) {
+      pendingPassage = (pendingPassage ? pendingPassage + "\n" : "") + line;
       continue;
     }
 

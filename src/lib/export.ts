@@ -9,6 +9,9 @@ export const formatPaperForWhatsApp = (paper: Paper, includeAnswers = false): st
   output += `------------------------------------\n\n`;
 
   paper.questions.forEach((q, index) => {
+    if (q.passageText) {
+      output += `📋 _સંદર્ભ:_ ${q.passageText}\n`;
+    }
     output += `*Q${index + 1}.* ${q.questionText}\n`;
     const labels = ["A", "B", "C", "D", "E"];
     q.options.forEach((opt, optIndex) => {
