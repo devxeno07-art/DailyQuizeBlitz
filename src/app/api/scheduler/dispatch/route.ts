@@ -4,7 +4,7 @@ import { getAllServerSchedules } from "@/lib/serverStorage";
 import { dispatchSchedule } from "@/lib/scheduler";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 /**
  * POST /api/scheduler/dispatch

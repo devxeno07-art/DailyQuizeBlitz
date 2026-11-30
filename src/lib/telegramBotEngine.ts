@@ -2,6 +2,12 @@ import crypto from "crypto";
 import { generateTop3Banner } from "./bannerGenerator";
 import { triggerQuizRunner } from "./quizRunner";
 import {
+  createMistakeAccessToken,
+  extractUserMistakesFromSession,
+  getUserActiveMistakePacks,
+  saveSessionMistakePacks,
+} from "./mistakes";
+import {
   TelegramBotConfig,
   TelegramParticipant,
   TelegramQuiz,
@@ -355,11 +361,29 @@ const callTelegram = async (
   }
 };
 
-const sendMessage = async (
+const stripButtonStyles = (replyMarkup: any): any => {
+  if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard)) {
+    return replyMarkup;
+  }
+  return {
+    ...replyMarkup,
+    inline_keyboard: replyMarkup.inline_keyboard.map((row: any[]) =>
+      Array.isArray(row)
+        ? row.map((btn: any) => {
+            if (!btn || typeof btn !== "object") return btn;
+            const { style: _ignored, ...rest } = btn;
+            return rest;
+          })
+        : row
+    ),
+  };
+};
+
+const sendMessageWithResult = async (
   ctx: Pick<BotContext, "token" | "chatId">,
   text: string,
   replyMarkup?: any
-): Promise<boolean> => {
+): Promise<{ ok: boolean; messageId?: number }> => {
   let effectiveMarkup = replyMarkup;
   if (ctx.chatId < 0) {
     if (replyMarkup?.keyboard) {
@@ -369,14 +393,75 @@ const sendMessage = async (
     }
   }
 
-  const result = await callTelegram(ctx.token, "sendMessage", {
+  let result = await callTelegram(ctx.token, "sendMessage", {
     chat_id: ctx.chatId,
     text,
     parse_mode: "HTML",
     reply_markup: effectiveMarkup,
     disable_web_page_preview: true,
   });
-  return !!result.ok;
+
+  // Fallback if an older Bot API rejects colored button `style` field
+  if (
+    !result.ok &&
+    effectiveMarkup?.inline_keyboard &&
+    /style|button|markup|bad request/i.test(result.description || "")
+  ) {
+    result = await callTelegram(ctx.token, "sendMessage", {
+      chat_id: ctx.chatId,
+      text,
+      parse_mode: "HTML",
+      reply_markup: stripButtonStyles(effectiveMarkup),
+      disable_web_page_preview: true,
+    });
+  }
+
+  return {
+    ok: !!result.ok,
+    messageId: Number(result.result?.message_id) || undefined,
+  };
+};
+
+const sendMessage = async (
+  ctx: Pick<BotContext, "token" | "chatId">,
+  text: string,
+  replyMarkup?: any
+): Promise<boolean> => {
+  const res = await sendMessageWithResult(ctx, text, replyMarkup);
+  return res.ok;
+};
+
+const editMessageText = async (
+  ctx: Pick<BotContext, "token" | "chatId">,
+  messageId: number,
+  text: string,
+  replyMarkup?: any
+): Promise<boolean> => {
+  const payload: Record<string, any> = {
+    chat_id: ctx.chatId,
+    message_id: messageId,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  const res = await callTelegram(ctx.token, "editMessageText", payload);
+  return !!res.ok;
+};
+
+const setCelebrationReaction = async (
+  token: string,
+  chatId: number | string,
+  messageId: number,
+  emoji = "🎉"
+): Promise<void> => {
+  if (!token || !messageId) return;
+  await callTelegram(token, "setMessageReaction", {
+    chat_id: chatId,
+    message_id: messageId,
+    reaction: [{ type: "emoji", emoji }],
+    is_big: true,
+  }).catch(() => {});
 };
 
 const sendPhoto = async (
@@ -584,6 +669,29 @@ const getSortedParticipants = (
           new Date(b.lastAnsweredAt).getTime()
     );
 
+const formatRankBadge = (index: number, pad = false): string => {
+  const n = index + 1;
+  let label: string;
+  if (n === 1) label = "🥇 1st";
+  else if (n === 2) label = "🥈 2nd";
+  else if (n === 3) label = "🥉 3rd";
+  else {
+    const mod100 = n % 100;
+    const suffix =
+      mod100 >= 11 && mod100 <= 13
+        ? "th"
+        : n % 10 === 1
+        ? "st"
+        : n % 10 === 2
+        ? "nd"
+        : n % 10 === 3
+        ? "rd"
+        : "th";
+    label = `${n}${suffix}`;
+  }
+  return pad ? label.padEnd(7) : label;
+};
+
 const buildLeaderboardText = (
   session: TelegramQuizSession,
   final: boolean
@@ -609,11 +717,11 @@ const buildLeaderboardText = (
   }
 
   const header =
-    "ક્રમ  વિદ્યાર્થી          સ્કોર     ખોટા   %       ગ્રેડ\n" +
-    "--------------------------------------------------------\n";
+    "ક્રમ    વિદ્યાર્થી         સ્કોર     ખોટા   %       ગ્રેડ\n" +
+    "----------------------------------------------------------\n";
   const rows = shown
     .map((participant, index) => {
-      const rank = String(index + 1).padEnd(4);
+      const rank = formatRankBadge(index, true);
       const name = truncate(participant.name, 14).padEnd(15);
       const score = `${participant.score}/${totalQuestions}`.padEnd(9);
       const wrong = String(participant.wrong).padEnd(7);
@@ -632,16 +740,38 @@ const buildLeaderboardText = (
   if (participants.length > shown.length) {
     message += `\n… અને ${participants.length - shown.length} વધુ વિદ્યાર્થીઓ.\n`;
   }
-  message += `\n👏 <b>બધા સહભાગીઓને અભિનંદન!</b>\n`;
-  message += `📱 આપણી Mini App પર વિગતવાર પરિણામ અને ઉત્તરાવલી જુઓ.`;
+  message += `\n🎉 <b>બધા સહભાગીઓને અભિનંદન!</b> (24 કલાકમાં My Mistakes ફરીથી ટેસ્ટ આપી સુધારી લો 👇)`;
   return message;
+};
+
+const buildMyMistakesMarkup = (
+  botUsername: string,
+  sessionCode: string
+) => {
+  const cleanHandle = String(botUsername || "databasehandlerbot")
+    .trim()
+    .replace(/^@/, "");
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: "✅ My Mistakes (24h ફરીથી ટેસ્ટ આપો)",
+          url: `https://t.me/${cleanHandle}?start=mistakes_${encodeURIComponent(
+            sessionCode
+          )}`,
+          style: "success",
+        },
+      ],
+    ],
+  };
 };
 
 const sendLeaderboardTable = async (
   ctx: Pick<BotContext, "token" | "chatId">,
   session: TelegramQuizSession,
-  final: boolean
-): Promise<boolean> => {
+  final: boolean,
+  replyMarkup?: any
+): Promise<{ ok: boolean; messageId?: number }> => {
   const participants = getSortedParticipants(session);
   const totalQuestions = session.quiz.questions.length;
 
@@ -662,7 +792,7 @@ const sendLeaderboardTable = async (
             ? ((p.score / totalQuestions) * 100).toFixed(1)
             : "0.0";
         return [
-          { text: String(idx + 1), align: "center" },
+          { text: formatRankBadge(idx, false), align: "center" },
           { text: truncate(p.name, 16), align: "left" },
           { text: `${p.score}/${totalQuestions}`, align: "center" },
           { text: String(p.wrong), align: "center" },
@@ -672,8 +802,9 @@ const sendLeaderboardTable = async (
       }),
     ];
 
-    const richRes = await callTelegram(ctx.token, "sendRichMessage", {
+    let richRes = await callTelegram(ctx.token, "sendRichMessage", {
       chat_id: ctx.chatId,
+      reply_markup: replyMarkup,
       rich_message: {
         blocks: [
           {
@@ -686,13 +817,37 @@ const sendLeaderboardTable = async (
       },
     });
 
+    if (
+      !richRes.ok &&
+      replyMarkup?.inline_keyboard &&
+      /style|button|markup/i.test(richRes.description || "")
+    ) {
+      richRes = await callTelegram(ctx.token, "sendRichMessage", {
+        chat_id: ctx.chatId,
+        reply_markup: stripButtonStyles(replyMarkup),
+        rich_message: {
+          blocks: [
+            {
+              type: "table",
+              is_bordered: true,
+              is_striped: true,
+              cells: tableCells,
+            },
+          ],
+        },
+      });
+    }
+
     if (richRes.ok) {
-      return true;
+      return {
+        ok: true,
+        messageId: Number(richRes.result?.message_id) || undefined,
+      };
     }
   }
 
   const text = buildLeaderboardText(session, final);
-  return sendMessage(ctx, text);
+  return sendMessageWithResult(ctx, text, replyMarkup);
 };
 
 export const getTelegramUserAvatar = async (
@@ -732,6 +887,13 @@ const sendLeaderboard = async (
   final: boolean
 ): Promise<boolean> => {
   const participants = getSortedParticipants(session);
+  const config = await getServerBotConfig().catch(() => null);
+  const botHandle = config?.botUsername || "databasehandlerbot";
+
+  // Persist 24h personalized mistake packs for every participant when quiz completes
+  if (final && participants.length > 0) {
+    await saveSessionMistakePacks(session).catch(() => 0);
+  }
 
   // When final === true (quiz complete), notify users immediately that results are calculating
   if (final) {
@@ -745,9 +907,6 @@ const sendLeaderboard = async (
   // When final === true (quiz complete), generate and send the HD Top 3 Banner photo with user avatars!
   if (final && participants.length > 0) {
     try {
-      const config = await getServerBotConfig();
-      const botHandle = config.botUsername || "databasehandlerbot";
-
       // Fetch profile avatars for top 3 participants in parallel
       const top3 = participants.slice(0, 3);
       const avatarUrls: Record<string, string> = {};
@@ -777,16 +936,26 @@ const sendLeaderboard = async (
     }
   }
 
-  const ok = await sendLeaderboardTable(ctx, session, final);
+  const tableMarkup = final
+    ? buildMyMistakesMarkup(botHandle, session.code)
+    : undefined;
+  const tableRes = await sendLeaderboardTable(ctx, session, final, tableMarkup);
+
+  // Send big celebration emoji reaction (🎉) on the leaderboard table so
+  // tapping/long-pressing plays Telegram's full celebration animation!
+  if (tableRes.ok && final && tableRes.messageId && participants.length > 0) {
+    await setCelebrationReaction(ctx.token, ctx.chatId, tableRes.messageId, "🎉");
+  }
+
   // Only a FINAL leaderboard marks the session as done. Live /results calls
   // must not set leaderboardSentAt, otherwise finalizeDueSessions() would
   // skip the automatic final leaderboard later.
-  if (ok && final) {
+  if (tableRes.ok && final) {
     session.leaderboardSentAt = new Date().toISOString();
     session.status = "completed";
     await saveSession(session);
   }
-  return ok;
+  return tableRes.ok;
 };
 
 export const finalizeDueSessions = async (): Promise<number> => {
@@ -1023,13 +1192,13 @@ const startQuizSession = async (
   }
 
   const groupStartLockKey = `start_group_quiz:${ctx.chatId}`;
-  const gotGroupLock = await acquireRedisLock(groupStartLockKey, 20_000);
+  const gotGroupLock = await acquireRedisLock(groupStartLockKey, 55_000);
   if (!gotGroupLock) {
     return { ok: false, error: "Another quiz is starting in this group right now" };
   }
 
   const startLockKey = `start_quiz:${ctx.chatId}:${quiz.code.toUpperCase()}`;
-  const gotStartLock = await acquireRedisLock(startLockKey, 15_000);
+  const gotStartLock = await acquireRedisLock(startLockKey, 55_000);
   if (!gotStartLock) {
     await releaseRedisLock(groupStartLockKey).catch(() => {});
     return { ok: false, error: "Quiz start already in progress" };
@@ -1130,26 +1299,57 @@ const startQuizSession = async (
   // Clear any active upcoming test reminder message in this group now that the test is starting
   await clearGroupUpcomingReminder(ctx.token, ctx.chatId).catch(() => {});
 
-  const introOk = await sendMessage(
-    ctx,
-    `🎯 <b>મોક ટેસ્ટ શરૂ થઈ રહી છે!</b>\n\n` +
+  const renderIntroMessage = (secondsLeft: number) => {
+    const header =
+      secondsLeft > 0
+        ? `🎯 <b>મોક ટેસ્ટ શરૂ થઈ રહી છે!</b>`
+        : `🚀 <b>મોક ટેસ્ટ શરૂ થઈ ગઈ છે!</b>`;
+    const timerLine =
+      secondsLeft > 0
+        ? `⏳ <b>તૈયાર થઈ જાઓ! ટેસ્ટ ${secondsLeft} સેકન્ડમાં શરૂ થશે... (${secondsLeft}s)</b> 🔔`
+        : `🔥 <b>પ્રશ્ન 1 આવી રહ્યો છે! Good Luck!</b> 🎯`;
+
+    return (
+      `${header}\n\n` +
       `📝 <b>શીર્ષક:</b> ${escapeHtml(session.quiz.title)}\n` +
       `📚 <b>વિષય:</b> ${escapeHtml(session.quiz.subject)}\n` +
       `🔢 <b>કુલ પ્રશ્નો:</b> ${sendable.length}\n` +
       `⏱ <b>સમય:</b> ${session.quiz.timePerQuestion} સેકન્ડ/પ્રશ્ન\n` +
       `👤 <b>શરૂ કરનાર:</b> ${escapeHtml(session.startedBy.name)}\n\n` +
-      `⏳ <b>તૈયાર થઈ જાઓ! પ્રથમ પ્રશ્ન ૩... ૨... ૧... માં આવી રહ્યો છે!</b> 🚀`
+      timerLine
+    );
+  };
+
+  const introSent = await sendMessageAndGetId(
+    ctx.token,
+    ctx.chatId,
+    renderIntroMessage(30)
   );
 
-  if (!introOk) {
+  if (!introSent.ok) {
     session.status = "error";
     session.error = "Could not send intro message";
     await saveSession(session);
     return { ok: false, error: session.error };
   }
 
-  // 2.5-second countdown pause before first poll so participants are ready
-  await new Promise((resolve) => setTimeout(resolve, 2500));
+  // 30-second live countdown timer before Question 1 (steps: 30s -> 20s -> 10s -> 5s -> 0s)
+  const countdownStages: Array<{ waitMs: number; nextLabel: number }> = [
+    { waitMs: 10_000, nextLabel: 20 },
+    { waitMs: 10_000, nextLabel: 10 },
+    { waitMs: 5_000, nextLabel: 5 },
+    { waitMs: 5_000, nextLabel: 0 },
+  ];
+  for (const stage of countdownStages) {
+    await new Promise((resolve) => setTimeout(resolve, stage.waitMs));
+    if (introSent.messageId) {
+      await editMessageText(
+        ctx,
+        introSent.messageId,
+        renderIntroMessage(stage.nextLabel)
+      );
+    }
+  }
 
   // Only the first question is sent now. advanceQuizSessions() delivers the
   // remaining questions one by one after each open_period expires.
@@ -1578,6 +1778,156 @@ const handleTelegramMessageUpdate = async ({
     return { handled: true, action: "webhook_info" };
   }
 
+const handleMyMistakesEntry = async (
+  ctx: BotContext,
+  fromUserId: string,
+  requestedCode?: string
+): Promise<void> => {
+  const cleanCode = String(requestedCode || "").trim().toUpperCase();
+  let packs = await getUserActiveMistakePacks(fromUserId).catch(() => []);
+
+  // Backfill on-demand from session store if user clicked before mistake cache was written
+  if (cleanCode && !packs.some((p) => p.code.toUpperCase() === cleanCode)) {
+    const sess =
+      (await getLatestSessionByCode(cleanCode).catch(() => null)) || null;
+    if (sess && sess.participants?.[fromUserId]?.answeredCount > 0) {
+      const createdAtMs = new Date(
+        sess.leaderboardSentAt || sess.finalizeAt || sess.startedAt
+      ).getTime();
+      if (Date.now() - createdAtMs <= 24 * 60 * 60 * 1000) {
+        const extracted = extractUserMistakesFromSession(sess, fromUserId);
+        if (extracted) {
+          extracted.expiresAt = new Date(createdAtMs + 24 * 60 * 60 * 1000).toISOString();
+          packs = [extracted, ...packs];
+        }
+      }
+    }
+  }
+
+  const targetPack = cleanCode
+    ? packs.find((p) => p.code.toUpperCase() === cleanCode) || packs[0]
+    : packs[0];
+
+  if (!targetPack) {
+    await sendMessage(
+      ctx,
+      `⏰ <b>કોઈ એક્ટિવ My Mistakes (24 કલાક) મળ્યા નથી!</b>\n\n` +
+        `• નિયમ મુજબ દરેક ટેસ્ટ પૂરો થયાના <b>24 કલાકની અંદર</b> જ My Mistakes આપી શકાય છે.\n` +
+        `• ગ્રૂપમાં ટેસ્ટ રમ્યા પછી લીડરબોર્ડ નીચે આવેલા <b>My Mistakes</b> બટન પર ક્લિક કરો.`
+    );
+    return;
+  }
+
+  const msLeft = Math.max(0, new Date(targetPack.expiresAt).getTime() - Date.now());
+  const hrsLeft = Math.floor(msLeft / (60 * 60 * 1000));
+  const minsLeft = Math.floor((msLeft % (60 * 60 * 1000)) / (60 * 1000));
+
+  const token = await createMistakeAccessToken(fromUserId, targetPack.code);
+  const appBase = (ctx.config.webAppUrl || ctx.configuredAppUrl || "https://dailyquizeblitz.vercel.app")
+    .trim()
+    .replace(/\/$/, "");
+  const mistakesWebPath = `/mistakes?uid=${encodeURIComponent(
+    fromUserId
+  )}&code=${encodeURIComponent(targetPack.code)}&sig=${encodeURIComponent(token)}`;
+  const fullWebUrl = `${appBase}${mistakesWebPath}`;
+
+  const webBtn = fullWebUrl.startsWith("https://")
+    ? { text: "🌐 My Mistakes Web Test & Review ખોલો", web_app: { url: fullWebUrl }, style: "success" }
+    : { text: "🌐 My Mistakes Web Test & Review ખોલો", url: fullWebUrl, style: "success" };
+
+  if (targetPack.mistakes.length === 0) {
+    await sendMessage(
+      ctx,
+      `🎉 <b>વાહ! "${escapeHtml(targetPack.title)}" માં તમારી 0 ભૂલો હતી!</b>\n\n` +
+        `🏆 સ્કોર: <b>${targetPack.score}/${targetPack.totalQuestions}</b>\n` +
+        (packs.length > 1
+          ? `📚 તમારા છેલ્લા 24 કલાકના અન્ય <b>${packs.length - 1}</b> ટેસ્ટની ભૂલો વેબ પેજ પર ઉપલબ્ધ છે.`
+          : `✨ બધા જ જવાબો સાચા પડ્યા છે!`),
+      { inline_keyboard: [[webBtn]] }
+    );
+    return;
+  }
+
+  const keyboard: any[][] = [[webBtn]];
+  if (ctx.chatId > 0) {
+    keyboard.push([
+      {
+        text: `🤖 અહીં Bot માં Mistake Quiz રમો (${targetPack.mistakes.length} MCQs)`,
+        callback_data: `BOT_MISTAKE_QUIZ:${targetPack.code}`,
+        style: "primary",
+      },
+    ]);
+  }
+
+  await sendMessage(
+    ctx,
+    `🔄 <b>My Mistakes — 24 કલાક રિવિઝન ટેસ્ટ</b> 🎯\n\n` +
+      `📝 <b>ટેસ્ટ:</b> ${escapeHtml(targetPack.title)}\n` +
+      `🔑 કોડ: <code>${escapeHtml(targetPack.code)}</code>\n` +
+      `📊 તમારો સ્કોર: <b>${targetPack.score}/${targetPack.totalQuestions}</b>\n` +
+      `❌ ખોટા/છૂટેલા પ્રશ્નો: <b>${targetPack.mistakes.length} MCQs</b>\n` +
+      `⏳ <b>સમય મર્યાદા:</b> ${hrsLeft} કલાક ${minsLeft} મિનિટ બાકી (24h Rule)\n\n` +
+      `👇 નીચેના <b>Green બટન</b> પર ક્લિક કરી Web Page પર ભૂલો જુઓ અને ફરીથી ટેસ્ટ આપો!`,
+    { inline_keyboard: keyboard }
+  );
+};
+
+const handleStartMistakeBotQuiz = async (
+  ctx: BotContext,
+  fromUserId: string,
+  code: string
+): Promise<void> => {
+  const cleanCode = code.trim().toUpperCase();
+  const packs = await getUserActiveMistakePacks(fromUserId).catch(() => []);
+  const target =
+    packs.find((p) => p.code.toUpperCase() === cleanCode) || packs[0];
+
+  if (!target || target.mistakes.length === 0) {
+    await sendMessage(
+      ctx,
+      `⏰ આ ટેસ્ટ માટે કોઈ એક્ટિવ 24h ભૂલો બાકી નથી.`
+    );
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const mistakeQuiz: TelegramQuiz = {
+    code: `MIST-${target.code.replace(/[^A-Z0-9]/g, "").slice(-6)}`,
+    paperId: `${target.id}::mistakes_${fromUserId}`,
+    parentPaperId: target.id,
+    title: `🔄 My Mistakes: ${target.title}`,
+    subject: target.subject,
+    timePerQuestion: 25,
+    questions: target.mistakes.map((m, idx) => ({
+      id: m.questionId,
+      paperId: target.id,
+      questionNumber: idx + 1,
+      questionText: m.questionText,
+      options: m.options,
+      correctAnswer: m.correctAnswer,
+      explanation: m.explanation,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    })),
+    createdBy: target.userName,
+    creatorPhone: fromUserId,
+    createdAt: nowIso,
+  };
+
+  await startQuizSession(ctx, mistakeQuiz);
+};
+
+  if (cleanText.startsWith("BOT_MISTAKE_QUIZ:")) {
+    const code = cleanText.replace(/^BOT_MISTAKE_QUIZ:/i, "").trim();
+    await handleStartMistakeBotQuiz(ctx, fromUserId, code);
+    return { handled: true, action: "mistake_bot_quiz_started" };
+  }
+
+  if (cleanText === "/mistakes" || cleanText === "/mymistakes") {
+    await handleMyMistakesEntry(ctx, fromUserId);
+    return { handled: true, action: "mistakes_menu" };
+  }
+
   // ADMIN
   if (cleanText.startsWith("/admin") || cleanText === "ADMIN_PANEL") {
     if (!isAdmin) {
@@ -1630,7 +1980,13 @@ const handleTelegramMessageUpdate = async ({
     const parts = cleanText.split(/\s+/);
     let deepLinkedCode = "";
     if (parts[1]) {
-      deepLinkedCode = parts[1].replace(/^test_/, "").trim();
+      const payloadParam = parts[1].trim();
+      if (/^mistakes_/i.test(payloadParam)) {
+        const mistakeCode = payloadParam.replace(/^mistakes_/i, "").trim();
+        await handleMyMistakesEntry(ctx, fromUserId, mistakeCode);
+        return { handled: true, action: "mistakes_deeplink" };
+      }
+      deepLinkedCode = payloadParam.replace(/^test_/, "").trim();
     }
 
     if (deepLinkedCode) {

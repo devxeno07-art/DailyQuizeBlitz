@@ -238,3 +238,31 @@ export interface ServerOverviewStats {
   storageMode: "supabase" | "redis" | "file" | "memory";
   webhookConfigured: boolean;
 }
+
+export interface UserMistakeQuestion {
+  questionId: string;
+  questionNumber: number;
+  questionText: string;
+  options: string[];
+  correctAnswer: number;
+  selectedOption: number; // -1 if skipped or retracted
+  explanation?: string;
+}
+
+export interface UserMistakePack {
+  id: string; // `${code}@${chatId}`
+  telegramUserId: string;
+  userName: string;
+  code: string;
+  chatId: number;
+  title: string;
+  subject: string;
+  totalQuestions: number;
+  score: number;
+  wrongCount: number;
+  mistakes: UserMistakeQuestion[];
+  createdAt: string;
+  expiresAt: string; // 24 hours after test completion
+  retestCompletedAt?: string;
+  retestBestScore?: number;
+}

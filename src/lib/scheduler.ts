@@ -400,7 +400,7 @@ export const dispatchSchedule = async (
 
   const schedLockKey = `sched_dispatch:${schedule.id}`;
   const groupLockKey = `group_dispatch:${targetGroupId}`;
-  const gotSchedLock = await acquireRedisLock(schedLockKey, 45_000);
+  const gotSchedLock = await acquireRedisLock(schedLockKey, 70_000);
   if (!gotSchedLock) {
     return {
       ok: false,
@@ -408,7 +408,7 @@ export const dispatchSchedule = async (
     };
   }
 
-  const gotGroupLock = await acquireRedisLock(groupLockKey, 25_000);
+  const gotGroupLock = await acquireRedisLock(groupLockKey, 60_000);
   if (!gotGroupLock) {
     await releaseRedisLock(schedLockKey).catch(() => {});
     return {
