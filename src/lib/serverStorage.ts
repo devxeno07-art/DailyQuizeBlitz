@@ -343,7 +343,8 @@ export const getSessionTotalQuestions = (
 
 const compactSessionRecord = (
   session: TelegramQuizSession,
-  nowMs: number
+  nowMs: number,
+  nonActiveRank: number
 ): TelegramQuizSession => {
   const totalQuestions = getSessionTotalQuestions(session);
   if (session.status === "active") {
@@ -353,11 +354,14 @@ const compactSessionRecord = (
   }
 
   const startedMs = new Date(session.startedAt || 0).getTime();
-  const isOlderThan48h =
-    Number.isFinite(startedMs) && startedMs > 0 && nowMs - startedMs > 48 * 60 * 60 * 1000;
+  const isOlderThan24h =
+    Number.isFinite(startedMs) && startedMs > 0 && nowMs - startedMs > 24 * 60 * 60 * 1000;
+  // Keep raw polls & per-poll answers only for the latest 5 completed sessions within 24h
+  // so `sessions.json` stays <150 KB and never triggers Postgres chunking.
+  const trimDetails = isOlderThan24h || nonActiveRank >= 5;
 
   let compactParticipants = session.participants || {};
-  if (isOlderThan48h) {
+  if (trimDetails) {
     const slim: TelegramQuizSession["participants"] = {};
     for (const [uid, p] of Object.entries(compactParticipants)) {
       slim[uid] = { ...p, answers: {} };
@@ -371,7 +375,7 @@ const compactSessionRecord = (
     quiz: session.quiz
       ? { ...session.quiz, questions: [] }
       : session.quiz,
-    polls: isOlderThan48h ? [] : session.polls || [],
+    polls: trimDetails ? [] : session.polls || [],
     participants: compactParticipants,
   };
 };
@@ -393,9 +397,14 @@ const compactSessionsForStorage = (
         new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
     );
 
+  let nonActiveRank = 0;
   return [...active, ...rest]
     .slice(0, MAX_SESSIONS)
-    .map((s) => compactSessionRecord(s, nowMs));
+    .map((s) =>
+      s.status === "active"
+        ? compactSessionRecord(s, nowMs, 0)
+        : compactSessionRecord(s, nowMs, nonActiveRank++)
+    );
 };
 
 export const getAllSessions = async (): Promise<TelegramQuizSession[]> => {
