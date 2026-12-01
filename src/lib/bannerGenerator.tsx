@@ -104,7 +104,11 @@ export const generateTop3Banner = async (
       return null;
     }
 
-    const totalQuestions = session.quiz?.questions?.length || 0;
+    const totalQuestions =
+      session.totalQuestions ||
+      session.quiz?.questions?.length ||
+      session.polls?.length ||
+      0;
     const rawTitle = safeBannerText(session.quiz?.title, "MOCK TEST");
     const title = rawTitle.toUpperCase();
     const subject = session.quiz?.subject

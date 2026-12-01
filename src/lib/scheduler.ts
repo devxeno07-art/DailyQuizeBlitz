@@ -439,7 +439,7 @@ export const dispatchSchedule = async (
 
     const activeGroupSess = sessions.find((s) => {
       if (String(s.chatId) !== targetGroupId || s.status !== "active") return false;
-      const totalQ = s.quiz?.questions?.length || 0;
+      const totalQ = s.totalQuestions || s.quiz?.questions?.length || 0;
       if (s.polls.length >= totalQ) return false;
       const lastPoll = s.polls[s.polls.length - 1];
       const lastActivity = new Date(lastPoll?.sentAt || s.startedAt).getTime();

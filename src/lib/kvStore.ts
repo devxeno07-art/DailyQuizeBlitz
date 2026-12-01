@@ -103,10 +103,34 @@ const supabaseHeaders = (extra: Record<string, string> = {}): Record<string, str
   ...extra,
 });
 
+const fetchWithTransientRetry = async (
+  url: string,
+  init: RequestInit,
+  attempts = 2
+): Promise<Response> => {
+  let lastErr: any;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.status >= 500 && i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+      }
+    }
+  }
+  throw lastErr;
+};
+
 const supabaseGet = async (key: string): Promise<string | null> => {
   const base = SUPABASE_URL.replace(/\/$/, "");
   const target = sbKeyName(key);
-  const res = await fetch(
+  const res = await fetchWithTransientRetry(
     `${base}/rest/v1/app_settings?key=eq.${encodeURIComponent(
       target
     )}&select=value`,
@@ -134,7 +158,7 @@ const supabaseGet = async (key: string): Promise<string | null> => {
       for (let i = 0; i < chunkKeys.length; i += 12) {
         const batchKeys = chunkKeys.slice(i, i + 12);
         const inList = batchKeys.map((k) => `"${encodeURIComponent(k)}"`).join(",");
-        const cRes = await fetch(
+        const cRes = await fetchWithTransientRetry(
           `${base}/rest/v1/app_settings?key=in.(${inList})&select=key,value`,
           {
             headers: supabaseHeaders(),
@@ -169,16 +193,20 @@ const supabaseUpsertBatch = async (
   rows: Array<{ key: string; value: string; updated_at: string }>
 ): Promise<void> => {
   const base = SUPABASE_URL.replace(/\/$/, "");
-  const res = await fetch(`${base}/rest/v1/app_settings`, {
-    method: "POST",
-    headers: supabaseHeaders({
-      "Content-Type": "application/json",
-      Prefer: "resolution=merge-duplicates,return=minimal",
-    }),
-    body: JSON.stringify(rows),
-    cache: "no-store",
-    signal: AbortSignal.timeout(15000),
-  });
+  const res = await fetchWithTransientRetry(
+    `${base}/rest/v1/app_settings`,
+    {
+      method: "POST",
+      headers: supabaseHeaders({
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates,return=minimal",
+      }),
+      body: JSON.stringify(rows),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+    },
+    2
+  );
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
     throw new Error(`Supabase SET failed (${res.status}): ${errText}`);
@@ -188,13 +216,13 @@ const supabaseUpsertBatch = async (
 const cleanupOldChunks = async (target: string, currentVersion: string): Promise<void> => {
   try {
     const base = SUPABASE_URL.replace(/\/$/, "");
-    // Only delete chunks older than 10 minutes so concurrent in-flight writes
+    // Only delete chunks older than 2 minutes so concurrent in-flight writes
     // from another serverless lambda are never deleted mid-upload.
-    const cutoff = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const cutoff = new Date(Date.now() - 2 * 60 * 1000).toISOString();
     const res = await fetch(
       `${base}/rest/v1/app_settings?key=like.${encodeURIComponent(
         `${target}::chunk:*`
-      )}&updated_at=lt.${encodeURIComponent(cutoff)}&select=key`,
+      )}&updated_at=lt.${encodeURIComponent(cutoff)}&select=key&limit=200`,
       {
         headers: supabaseHeaders(),
         cache: "no-store",
@@ -204,15 +232,22 @@ const cleanupOldChunks = async (target: string, currentVersion: string): Promise
     if (!res.ok) return;
     const rows = (await res.json()) as Array<{ key: string }>;
     const keepPrefix = `${target}::chunk:${currentVersion}:`;
-    const stale = rows.map((r) => r.key).filter((k) => !k.startsWith(keepPrefix));
+    const stale = rows
+      .map((r) => r.key)
+      .filter((k) => currentVersion === "__none__" || !k.startsWith(keepPrefix));
     if (stale.length === 0) return;
-    const inList = stale.slice(0, 40).map((k) => `"${encodeURIComponent(k)}"`).join(",");
-    await fetch(`${base}/rest/v1/app_settings?key=in.(${inList})`, {
-      method: "DELETE",
-      headers: supabaseHeaders(),
-      cache: "no-store",
-      signal: AbortSignal.timeout(5000),
-    }).catch(() => {});
+    for (let i = 0; i < stale.length; i += 40) {
+      const inList = stale
+        .slice(i, i + 40)
+        .map((k) => `"${encodeURIComponent(k)}"`)
+        .join(",");
+      await fetch(`${base}/rest/v1/app_settings?key=in.(${inList})`, {
+        method: "DELETE",
+        headers: supabaseHeaders(),
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+    }
   } catch {
     // Best-effort GC
   }
@@ -224,6 +259,9 @@ const supabaseSet = async (key: string, value: string): Promise<void> => {
 
   if (value.length <= SB_CHUNK_SIZE) {
     await supabaseUpsertBatch([{ key: target, value, updated_at: now }]);
+    if (key === "sessions.json" || key === "papers.json" || key === "quizzes.json") {
+      cleanupOldChunks(target, "__none__").catch(() => {});
+    }
     return;
   }
 
@@ -479,6 +517,25 @@ export const kvGetJsonBatch = async <T>(keys: string[]): Promise<Map<string, T>>
   return result;
 };
 
+/** Serialize and persist a JSON document strictly (throws if primary cloud write fails). */
+export const kvSetJsonStrict = async <T>(key: string, value: T): Promise<void> => {
+  const raw = JSON.stringify(value);
+  memoryStore.set(key, raw);
+
+  if (HAS_SUPABASE) {
+    await supabaseSet(key, raw);
+    if (isRedisHealthy()) {
+      redisSet(key, raw).catch(() => {});
+    }
+    if (!process.env.VERCEL) {
+      fileSet(key, raw).catch(() => {});
+    }
+    return;
+  }
+
+  await kvSetJson(key, value);
+};
+
 /** Serialize and persist a JSON document. */
 export const kvSetJson = async <T>(key: string, value: T): Promise<void> => {
   const raw = JSON.stringify(value);
@@ -627,7 +684,22 @@ const acquireSupabaseLock = async (
       signal: AbortSignal.timeout(8000),
     });
 
-    if (ins.status === 201 || ins.status === 200) return true;
+    if (ins.status === 201 || ins.status === 200) {
+      // Opportunistic GC of expired lock rows older than 3 hours so kv_lock:* stays small
+      if (Math.random() < 0.05) {
+        const staleLockCutoff = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+        fetch(
+          `${base}/rest/v1/app_settings?key=like.${encodeURIComponent("kv_lock:*")}&updated_at=lt.${encodeURIComponent(staleLockCutoff)}`,
+          {
+            method: "DELETE",
+            headers: supabaseHeaders(),
+            cache: "no-store",
+            signal: AbortSignal.timeout(3000),
+          }
+        ).catch(() => {});
+      }
+      return true;
+    }
     if (ins.status === 409) return false;
     return null;
   } catch {
@@ -678,7 +750,10 @@ export const acquireRedisLock = async (
       lockKey.startsWith("group_dispatch:") ||
       lockKey.startsWith("start_group_quiz:") ||
       lockKey.startsWith("start_quiz:") ||
-      lockKey.startsWith("poll_send:");
+      lockKey.startsWith("poll_send:") ||
+      lockKey.startsWith("poll_claim:") ||
+      lockKey.startsWith("finalize:") ||
+      lockKey.startsWith("finalize_claim:");
     if (isCritical) return false;
   }
 

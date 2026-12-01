@@ -212,6 +212,7 @@ export interface TelegramQuizSession {
   code: string;
   chatId: number;
   chatTitle?: string;
+  totalQuestions?: number; // Preserved even after completed session compacts quiz.questions
   quiz: TelegramQuiz; // snapshot of the quiz at launch time
   status: "active" | "completed" | "stopped" | "error";
   startedAt: string;

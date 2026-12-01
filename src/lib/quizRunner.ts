@@ -1,5 +1,9 @@
 import { waitUntil } from "@vercel/functions";
-import { getAllSessions, saveSession } from "./serverStorage";
+import {
+  getAllSessions,
+  getSessionTotalQuestions,
+  saveSession,
+} from "./serverStorage";
 import {
   advanceQuizSessions,
   finalizeDueSessions,
@@ -157,15 +161,23 @@ export const runQuizAdvanceLoop = async (
       const sessions = await getAllSessions();
       const currentLoopNow = Date.now();
 
-      // Filter active sessions and close any stale ones (> 30 min)
+      // Filter active sessions and close any genuinely stuck/abandoned ones (>15m idle)
       const activeSessions: typeof sessions = [];
       for (const s of sessions) {
         if (s.status !== "active") continue;
-        const ageMs = currentLoopNow - new Date(s.startedAt).getTime();
-        if (ageMs > 30 * 60 * 1000) {
+        const lastPoll = s.polls?.[s.polls.length - 1];
+        const lastPollTs = new Date(lastPoll?.sentAt || s.startedAt).getTime();
+        const finalizeTs = s.finalizeAt ? new Date(s.finalizeAt).getTime() : 0;
+        const latestActivityTs = Math.max(
+          Number.isFinite(lastPollTs) ? lastPollTs : 0,
+          Number.isFinite(finalizeTs) ? finalizeTs : 0
+        );
+        const idleMs = latestActivityTs > 0 ? currentLoopNow - latestActivityTs : 0;
+        const hardCapMs = currentLoopNow - new Date(s.startedAt).getTime();
+        if (idleMs > 15 * 60 * 1000 || hardCapMs > 3 * 60 * 60 * 1000) {
           s.status = "completed";
-          s.error = "Session auto-completed after 30m timeout";
-          await saveSession(s);
+          s.error = "Session auto-completed after inactivity timeout";
+          await saveSession(s).catch(() => {});
           continue;
         }
         activeSessions.push(s);
@@ -181,7 +193,7 @@ export const runQuizAdvanceLoop = async (
       let minDueAt = Infinity;
 
       for (const session of activeSessions) {
-        const total = session.quiz?.questions?.length || 0;
+        const total = getSessionTotalQuestions(session);
         if (session.polls.length < total) {
           if (session.polls.length === 0) {
             minDueAt = Math.min(minDueAt, currentLoopNow);
@@ -267,7 +279,7 @@ export const runQuizAdvanceLoop = async (
       const stillActive = postSessions.some(
         (s) =>
           s.status === "active" &&
-          (s.polls.length < (s.quiz?.questions?.length || 0) ||
+          (s.polls.length < getSessionTotalQuestions(s) ||
             !s.leaderboardSentAt)
       );
       if (stillActive) {

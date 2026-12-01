@@ -17,6 +17,7 @@ import {
   kvGetJsonBatch,
   kvGetJsonStrict,
   kvSetJson,
+  kvSetJsonStrict,
   withKeyLock,
   withDistributedLock,
 } from "./kvStore";
@@ -31,7 +32,7 @@ const ATTEMPTS_KEY = "attempts.json";
 const PAPER_SETS_KEY = "paper_set_progress.json";
 
 const MAX_QUIZZES = 800;
-const MAX_SESSIONS = 400;
+const MAX_SESSIONS = 80;
 const MAX_ATTEMPTS = 1000;
 
 const envDefaults = (): TelegramBotConfig => ({
@@ -331,8 +332,79 @@ export const deleteServerQuiz = async (
 export const sessionId = (code: string, chatId: number): string =>
   `${code.toUpperCase()}@${chatId}`;
 
+export const getSessionTotalQuestions = (
+  session: TelegramQuizSession
+): number =>
+  Number(session.totalQuestions) ||
+  (Array.isArray(session.quiz?.questions) && session.quiz.questions.length > 0
+    ? session.quiz.questions.length
+    : 0) ||
+  (Array.isArray(session.polls) ? session.polls.length : 0);
+
+const compactSessionRecord = (
+  session: TelegramQuizSession,
+  nowMs: number
+): TelegramQuizSession => {
+  const totalQuestions = getSessionTotalQuestions(session);
+  if (session.status === "active") {
+    return totalQuestions > 0 && session.totalQuestions !== totalQuestions
+      ? { ...session, totalQuestions }
+      : session;
+  }
+
+  const startedMs = new Date(session.startedAt || 0).getTime();
+  const isOlderThan48h =
+    Number.isFinite(startedMs) && startedMs > 0 && nowMs - startedMs > 48 * 60 * 60 * 1000;
+
+  let compactParticipants = session.participants || {};
+  if (isOlderThan48h) {
+    const slim: TelegramQuizSession["participants"] = {};
+    for (const [uid, p] of Object.entries(compactParticipants)) {
+      slim[uid] = { ...p, answers: {} };
+    }
+    compactParticipants = slim;
+  }
+
+  return {
+    ...session,
+    totalQuestions: totalQuestions || undefined,
+    quiz: session.quiz
+      ? { ...session.quiz, questions: [] }
+      : session.quiz,
+    polls: isOlderThan48h ? [] : session.polls || [],
+    participants: compactParticipants,
+  };
+};
+
+const compactSessionsForStorage = (
+  sessions: TelegramQuizSession[]
+): TelegramQuizSession[] => {
+  const nowMs = Date.now();
+  const active = sessions
+    .filter((s) => s.status === "active")
+    .sort(
+      (a, b) =>
+        new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+    );
+  const rest = sessions
+    .filter((s) => s.status !== "active")
+    .sort(
+      (a, b) =>
+        new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
+    );
+
+  return [...active, ...rest]
+    .slice(0, MAX_SESSIONS)
+    .map((s) => compactSessionRecord(s, nowMs));
+};
+
 export const getAllSessions = async (): Promise<TelegramQuizSession[]> => {
   const sessions = await kvGetJson<TelegramQuizSession[]>(SESSIONS_KEY, []);
+  return Array.isArray(sessions) ? sessions : [];
+};
+
+export const getAllSessionsStrict = async (): Promise<TelegramQuizSession[]> => {
+  const sessions = await kvGetJsonStrict<TelegramQuizSession[]>(SESSIONS_KEY, []);
   return Array.isArray(sessions) ? sessions : [];
 };
 
@@ -407,8 +479,26 @@ const mergeSessionRecords = (
     ? new Date(incoming.finalizeAt).getTime()
     : 0;
 
+  const preservedQuestions =
+    incoming.status === "active" &&
+    (!incoming.quiz?.questions || incoming.quiz.questions.length === 0) &&
+    existing.quiz?.questions?.length > 0
+      ? existing.quiz.questions
+      : incoming.quiz?.questions || [];
+
+  const totalQuestions = Math.max(
+    Number(existing.totalQuestions) || 0,
+    Number(incoming.totalQuestions) || 0,
+    preservedQuestions.length,
+    mergedPolls.length
+  );
+
   return {
     ...incoming,
+    totalQuestions: totalQuestions > 0 ? totalQuestions : undefined,
+    quiz: incoming.quiz
+      ? { ...incoming.quiz, questions: preservedQuestions }
+      : incoming.quiz,
     polls: mergedPolls,
     participants: mergedParticipants,
     finalizeAt:
@@ -420,20 +510,16 @@ const mergeSessionRecords = (
 export const saveSession = async (
   session: TelegramQuizSession
 ): Promise<void> => {
-  await withDistributedLock("sessions_write", 4000, async () => {
+  await withDistributedLock("sessions_write", 8000, async () => {
     await withKeyLock(SESSIONS_KEY, async () => {
-      const all = await getAllSessions();
+      const all = await getAllSessionsStrict();
       const idx = all.findIndex((s) => s.id === session.id);
       if (idx >= 0) {
         all[idx] = mergeSessionRecords(all[idx], session);
       } else {
         all.unshift(session);
       }
-      all.sort(
-        (a, b) =>
-          new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
-      );
-      await kvSetJson(SESSIONS_KEY, all.slice(0, MAX_SESSIONS));
+      await kvSetJsonStrict(SESSIONS_KEY, compactSessionsForStorage(all));
     });
   });
 };
@@ -454,9 +540,9 @@ export const recordSessionPollAnswer = async (params: {
   | { status: "recorded"; session: TelegramQuizSession; questionIndex: number }
 > => {
   const targetPollId = String(params.pollId || "").trim();
-  return await withDistributedLock("sessions_write", 4000, async () => {
+  return await withDistributedLock("sessions_write", 8000, async () => {
     return await withKeyLock(SESSIONS_KEY, async () => {
-      const all = await getAllSessions();
+      const all = await getAllSessionsStrict();
       const sIdx = all.findIndex((s) =>
         s.polls.some((p) => String(p.pollId).trim() === targetPollId)
       );
@@ -520,7 +606,7 @@ export const recordSessionPollAnswer = async (params: {
 
       session.participants[params.userId] = participant;
       all[sIdx] = session;
-      await kvSetJson(SESSIONS_KEY, all.slice(0, MAX_SESSIONS));
+      await kvSetJsonStrict(SESSIONS_KEY, compactSessionsForStorage(all));
 
       return {
         status: "recorded" as const,

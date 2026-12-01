@@ -20,6 +20,7 @@ import {
   getSession,
   getLatestSessionByCode,
   getAllSessions,
+  getSessionTotalQuestions,
   saveSession,
   saveServerBotConfig,
   getServerOverviewStats,
@@ -696,7 +697,7 @@ const buildLeaderboardText = (
   session: TelegramQuizSession,
   final: boolean
 ): string => {
-  const totalQuestions = session.quiz.questions.length;
+  const totalQuestions = getSessionTotalQuestions(session);
   const participants = getSortedParticipants(session);
   const shown = participants.slice(0, 30);
 
@@ -773,7 +774,7 @@ const sendLeaderboardTable = async (
   replyMarkup?: any
 ): Promise<{ ok: boolean; messageId?: number }> => {
   const participants = getSortedParticipants(session);
-  const totalQuestions = session.quiz.questions.length;
+  const totalQuestions = getSessionTotalQuestions(session);
 
   if (participants.length > 0) {
     const shown = participants.slice(0, 30);
@@ -881,6 +882,34 @@ export const getTelegramUserAvatar = async (
   }
 };
 
+const SESSION_CLAIM_TTL_MS = 2 * 60 * 60 * 1000;
+
+const sessionRunKey = (session: TelegramQuizSession): string => {
+  const startTag = String(session.startedAt || "").replace(/[^0-9A-Za-z]/g, "");
+  return `${session.id}:${startTag || "run"}`;
+};
+
+const saveSessionWithRetry = async (
+  session: TelegramQuizSession,
+  retries = 3
+): Promise<boolean> => {
+  for (let i = 0; i < retries; i++) {
+    try {
+      await saveSession(session);
+      return true;
+    } catch (err) {
+      console.warn(
+        `[telegram] saveSession attempt ${i + 1}/${retries} failed for ${session.id}:`,
+        err
+      );
+      if (i < retries - 1) {
+        await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+      }
+    }
+  }
+  return false;
+};
+
 const sendLeaderboard = async (
   ctx: Pick<BotContext, "token" | "chatId">,
   session: TelegramQuizSession,
@@ -951,9 +980,17 @@ const sendLeaderboard = async (
   // must not set leaderboardSentAt, otherwise finalizeDueSessions() would
   // skip the automatic final leaderboard later.
   if (tableRes.ok && final) {
+    session.totalQuestions = getSessionTotalQuestions(session);
     session.leaderboardSentAt = new Date().toISOString();
-    session.status = "completed";
-    await saveSession(session);
+    if (session.status !== "stopped") {
+      session.status = "completed";
+    }
+    const saved = await saveSessionWithRetry(session, 3);
+    if (!saved) {
+      console.error(
+        `[telegram] Critical: Failed to persist final status for ${session.id}`
+      );
+    }
   }
   return tableRes.ok;
 };
@@ -965,14 +1002,17 @@ export const finalizeDueSessions = async (): Promise<number> => {
 
   const now = Date.now();
   const sessions = await getAllSessions();
-  const due = sessions.filter(
-    (session) =>
+  const due = sessions.filter((session) => {
+    const totalQ = getSessionTotalQuestions(session);
+    return (
       session.status === "active" &&
-      session.polls.length >= (session.quiz?.questions?.length || 0) &&
+      totalQ > 0 &&
+      session.polls.length >= totalQ &&
       session.finalizeAt &&
       new Date(session.finalizeAt).getTime() <= now &&
       !session.leaderboardSentAt
-  );
+    );
+  });
 
   let finalized = 0;
   for (const session of due) {
@@ -980,22 +1020,40 @@ export const finalizeDueSessions = async (): Promise<number> => {
     const acquired = await acquireRedisLock(finLockKey, 30_000);
     if (!acquired) continue;
 
-    const fresh = await getSession(session.code, session.chatId);
-    if (
-      !fresh ||
-      fresh.status !== "active" ||
-      fresh.leaderboardSentAt ||
-      fresh.polls.length < (fresh.quiz?.questions?.length || 0)
-    ) {
-      continue;
-    }
+    try {
+      const fresh = await getSession(session.code, session.chatId);
+      const totalQ = fresh ? getSessionTotalQuestions(fresh) : 0;
+      if (
+        !fresh ||
+        fresh.status !== "active" ||
+        fresh.leaderboardSentAt ||
+        totalQ === 0 ||
+        fresh.polls.length < totalQ
+      ) {
+        continue;
+      }
 
-    const ok = await sendLeaderboard(
-      { token, chatId: fresh.chatId },
-      fresh,
-      true
-    );
-    if (ok) finalized += 1;
+      // Durable claim prevents the same finished test run from publishing final results twice
+      // across retries, overlapping ticks, or transient storage glitches.
+      const finClaimKey = `finalize_claim:${sessionRunKey(fresh)}`;
+      const gotClaim = await acquireRedisLock(finClaimKey, SESSION_CLAIM_TTL_MS);
+      if (!gotClaim) {
+        continue;
+      }
+
+      const ok = await sendLeaderboard(
+        { token, chatId: fresh.chatId },
+        fresh,
+        true
+      );
+      if (ok) {
+        finalized += 1;
+      } else {
+        await releaseRedisLock(finClaimKey).catch(() => {});
+      }
+    } finally {
+      await releaseRedisLock(finLockKey).catch(() => {});
+    }
   }
   await processDuePendingDeletes().catch(() => 0);
   return finalized;
@@ -1018,9 +1076,13 @@ const sendPollForQuestion = async (
   ctx: Pick<BotContext, "token" | "chatId">,
   session: TelegramQuizSession,
   index: number
-): Promise<{ ok: boolean; error?: string }> => {
+): Promise<{ ok: boolean; error?: string; alreadyClaimed?: boolean }> => {
   if (session.polls.some((p) => p.questionIndex === index)) {
-    return { ok: false, error: `Question index ${index} already sent` };
+    return {
+      ok: false,
+      error: `Question index ${index} already sent`,
+      alreadyClaimed: true,
+    };
   }
 
   const question = session.quiz.questions[index];
@@ -1031,6 +1093,18 @@ const sendPollForQuestion = async (
   const prepared = preparePollOptions(question);
   if (!prepared) {
     return { ok: false, error: "Question has fewer than 2 valid options" };
+  }
+
+  // Durable idempotency claim prevents the exact same question index in a quiz run
+  // from ever being dispatched twice, even if session persistence temporarily lags.
+  const pollClaimKey = `poll_claim:${sessionRunKey(session)}:idx_${index}`;
+  const gotClaim = await acquireRedisLock(pollClaimKey, SESSION_CLAIM_TTL_MS);
+  if (!gotClaim) {
+    return {
+      ok: false,
+      error: `Question index ${index} already claimed`,
+      alreadyClaimed: true,
+    };
   }
 
   const total = session.quiz.questions.length;
@@ -1073,6 +1147,7 @@ const sendPollForQuestion = async (
   }
 
   const sentAt = new Date();
+  session.totalQuestions = total;
   session.polls.push({
     pollId: result.result.poll.id,
     questionIndex: index,
@@ -1087,7 +1162,12 @@ const sendPollForQuestion = async (
     sentAt.getTime() + timePerQuestion * 1000 + 1000
   ).toISOString();
   session.status = "active";
-  await saveSession(session);
+  const saved = await saveSessionWithRetry(session, 3);
+  if (!saved) {
+    console.error(
+      `[telegram] Failed to save session ${session.id} after sending Q${index + 1}`
+    );
+  }
   return { ok: true };
 };
 
@@ -1137,50 +1217,56 @@ export const advanceQuizSessions = async (): Promise<{
       const gotLock = await acquireRedisLock(pollLockKey, 30_000);
       if (!gotLock) continue;
 
-      // Re-read fresh session state from Redis inside the lock to prevent stale duplicates
-      const fresh = await getSession(session.code, session.chatId);
-      if (
-        !fresh ||
-        fresh.status !== "active" ||
-        fresh.polls.length !== qIndex ||
-        fresh.polls.some((p) => p.questionIndex === qIndex)
-      ) {
-        continue;
-      }
+      try {
+        // Re-read fresh session state inside the lock to prevent stale duplicates
+        const fresh = await getSession(session.code, session.chatId);
+        if (
+          !fresh ||
+          fresh.status !== "active" ||
+          fresh.polls.length !== qIndex ||
+          fresh.polls.some((p) => p.questionIndex === qIndex)
+        ) {
+          continue;
+        }
 
-      const freshLastPoll = fresh.polls[fresh.polls.length - 1];
-      const freshLastSentAt = freshLastPoll
-        ? new Date(freshLastPoll.sentAt).getTime()
-        : 0;
-      const freshDueAt =
-        freshLastSentAt +
-        getSessionTimePerQuestion(fresh) * 1000 +
-        NEXT_POLL_GRACE_MS;
-      if (Date.now() < freshDueAt) {
-        await releaseRedisLock(pollLockKey);
-        continue;
-      }
+        const freshLastPoll = fresh.polls[fresh.polls.length - 1];
+        const freshLastSentAt = freshLastPoll
+          ? new Date(freshLastPoll.sentAt).getTime()
+          : 0;
+        const freshDueAt =
+          freshLastSentAt +
+          getSessionTimePerQuestion(fresh) * 1000 +
+          NEXT_POLL_GRACE_MS;
+        if (Date.now() < freshDueAt) {
+          continue;
+        }
 
-      const ctx = { token, chatId: fresh.chatId };
-      const result = await sendPollForQuestion(ctx, fresh, qIndex);
+        const ctx = { token, chatId: fresh.chatId };
+        const result = await sendPollForQuestion(ctx, fresh, qIndex);
 
-      if (!result.ok) {
-        fresh.status = "error";
-        fresh.error = result.error;
-        await saveSession(fresh);
-        errors.push(`${fresh.id}: ${result.error}`);
-        await sendMessage(
-          ctx,
-          `⚠️ <b>પોલ મોકલવામાં ભૂલ આવી.</b>\n` +
-            `પ્રશ્ન #${fresh.polls.length + 1} પર ટેસ્ટ અટકી ગઈ.\n\n` +
-            `<i>${escapeHtml(result.error || "Unknown error")}</i>\n\n` +
-            `👉 હજુ સુધી મળેલા જવાબોનું પરિણામ: <code>/results ${escapeHtml(
-              fresh.code
-            )}</code>`
-        );
-        continue;
+        if (!result.ok) {
+          if (result.alreadyClaimed) {
+            continue;
+          }
+          fresh.status = "error";
+          fresh.error = result.error;
+          await saveSessionWithRetry(fresh, 3);
+          errors.push(`${fresh.id}: ${result.error}`);
+          await sendMessage(
+            ctx,
+            `⚠️ <b>પોલ મોકલવામાં ભૂલ આવી.</b>\n` +
+              `પ્રશ્ન #${fresh.polls.length + 1} પર ટેસ્ટ અટકી ગઈ.\n\n` +
+              `<i>${escapeHtml(result.error || "Unknown error")}</i>\n\n` +
+              `👉 હજુ સુધી મળેલા જવાબોનું પરિણામ: <code>/results ${escapeHtml(
+                fresh.code
+              )}</code>`
+          );
+          continue;
+        }
+        sent += 1;
+      } finally {
+        await releaseRedisLock(pollLockKey).catch(() => {});
       }
-      sent += 1;
     }
 
     await processDuePendingDeletes().catch(() => 0);
@@ -1224,7 +1310,7 @@ const startQuizSession = async (
   const allSessions = await getAllSessions();
   const activeInGroup = allSessions.find((s) => {
     if (s.chatId !== ctx.chatId || s.status !== "active") return false;
-    const totalQ = s.quiz?.questions?.length || 0;
+    const totalQ = getSessionTotalQuestions(s);
     if (s.polls.length >= totalQ) return false;
     const lastPoll = s.polls[s.polls.length - 1];
     const lastTs = new Date(lastPoll?.sentAt || s.startedAt).getTime();
@@ -1293,6 +1379,7 @@ const startQuizSession = async (
     code: quiz.code,
     chatId: ctx.chatId,
     chatTitle: ctx.chatTitle,
+    totalQuestions: sendable.length,
     quiz: {
       ...quiz,
       questions: sendable.map((entry) => entry.question),
@@ -1311,7 +1398,7 @@ const startQuizSession = async (
     polls: [],
     participants: {},
   };
-  await saveSession(session);
+  await saveSessionWithRetry(session, 3);
   // Clear any active upcoming test reminder message in this group now that the test is starting
   await clearGroupUpcomingReminder(ctx.token, ctx.chatId).catch(() => {});
 
@@ -1537,7 +1624,7 @@ const handleStop = async (ctx: BotContext, code: string): Promise<void> => {
   }
 
   session.status = "stopped";
-  await saveSession(session);
+  await saveSessionWithRetry(session, 3);
   await sendMessage(
     ctx,
     `🛑 <b>મોક ટેસ્ટ બંધ કરવામાં આવી છે.</b>\nઅંતિમ પરિણામ નીચે મુજબ છે:`
@@ -1811,7 +1898,17 @@ const handleMyMistakesEntry = async (
         sess.leaderboardSentAt || sess.finalizeAt || sess.startedAt
       ).getTime();
       if (Date.now() - createdAtMs <= 24 * 60 * 60 * 1000) {
-        const extracted = extractUserMistakesFromSession(sess, fromUserId);
+        let hydratedSess = sess;
+        if (!hydratedSess.quiz?.questions || hydratedSess.quiz.questions.length === 0) {
+          const storedQuiz = await getServerQuizByCode(sess.code).catch(() => null);
+          if (storedQuiz?.questions?.length) {
+            hydratedSess = {
+              ...sess,
+              quiz: { ...sess.quiz, questions: storedQuiz.questions },
+            };
+          }
+        }
+        const extracted = extractUserMistakesFromSession(hydratedSess, fromUserId);
         if (extracted) {
           extracted.expiresAt = new Date(createdAtMs + 24 * 60 * 60 * 1000).toISOString();
           packs = [extracted, ...packs];

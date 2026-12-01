@@ -89,14 +89,24 @@ export async function POST(req: NextRequest) {
       safeWaitUntil(executeDelayedDelete(chatId, messageId, delayMs));
     }
     
-    // Immediate poll advancement check if any session was already due
-    const advanced = await advanceQuizSessions().catch(() => ({
-      sent: 0,
-      errors: [],
-    }));
+    const shouldAdvance =
+      !update.poll_answer ||
+      (result.handled && result.action !== "late_poll_answer_ignored");
 
-    // Trigger or continue the autonomous background runner on Fluid Compute
-    safeWaitUntil(triggerQuizRunner(hostOrigin));
+    // Immediate poll advancement check for commands/callbacks; for poll_answer updates,
+    // rely on the background runner so concurrent votes never pile up lock contention.
+    const advanced =
+      shouldAdvance && !update.poll_answer
+        ? await advanceQuizSessions().catch(() => ({
+            sent: 0,
+            errors: [],
+          }))
+        : { sent: 0, errors: [] };
+
+    if (shouldAdvance) {
+      // Trigger or continue the autonomous background runner on Fluid Compute
+      safeWaitUntil(triggerQuizRunner(hostOrigin));
+    }
 
     return NextResponse.json({
       ok: true,
