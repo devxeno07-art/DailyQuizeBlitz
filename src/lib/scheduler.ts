@@ -19,7 +19,9 @@ import {
   getAllSessions,
   getAllUpcomingReminders,
   getPaperByIdOrCodeFromServer,
+  getPreTestStudyForGroup,
   getServerBotConfig,
+  getServerQuizByCode,
   removePendingDelete,
   savePaperSetDispatch,
   saveServerQuiz,
@@ -28,11 +30,16 @@ import {
 } from "./serverStorage";
 import { acquireRedisLock, releaseRedisLock } from "./kvStore";
 import {
+  clearGroupPreTestStudy,
   clearGroupUpcomingReminder,
   deleteTelegramMessageSafe,
   dispatchQuizToChat,
   sendMessageAndGetId,
 } from "./telegramBotEngine";
+import {
+  ensurePreTestStudyForSchedule,
+  PRETEST_STUDY_WINDOW_MINUTES,
+} from "./preTestStudy";
 
 const IST_TIME_ZONE = "Asia/Kolkata";
 
@@ -452,7 +459,30 @@ export const dispatchSchedule = async (
       };
     }
 
-    const quiz = await buildQuizFromSchedule(activeTarget);
+    // Reuse the exact quiz that was pre-built for the 1-hour Pre-Test Study Feed
+    // so students get the exact same questions whose explanations they just revised.
+    let quiz: TelegramQuiz | null = null;
+    const preparedStudy = await getPreTestStudyForGroup(targetGroupId).catch(
+      () => null
+    );
+    const todayIst = getIstParts().day;
+    if (
+      preparedStudy &&
+      preparedStudy.scheduleId === activeTarget.id &&
+      preparedStudy.preparedQuizCode &&
+      (options.force || preparedStudy.targetDay === todayIst)
+    ) {
+      const loadedPrepared = await getServerQuizByCode(
+        preparedStudy.preparedQuizCode
+      ).catch(() => null);
+      if (loadedPrepared && Array.isArray(loadedPrepared.questions) && loadedPrepared.questions.length > 0) {
+        quiz = loadedPrepared;
+      }
+    }
+
+    if (!quiz) {
+      quiz = await buildQuizFromSchedule(activeTarget);
+    }
     if (!quiz) {
       return {
         ok: false,
@@ -518,10 +548,13 @@ export const dispatchSchedule = async (
 
     await saveServerSchedule(activeTarget);
 
-    // Clean up any pending upcoming test reminder in this group now that test started
+    // Clean up any pending upcoming reminder or pre-test study board now that test started
     const token = botConfig.botToken || process.env.TELEGRAM_BOT_TOKEN || "";
     if (token) {
-      await clearGroupUpcomingReminder(token, targetGroupId).catch(() => {});
+      await Promise.all([
+        clearGroupUpcomingReminder(token, targetGroupId).catch(() => {}),
+        clearGroupPreTestStudy(token, targetGroupId).catch(() => {}),
+      ]);
     }
 
     return { ok: true, code: quiz.code };
@@ -655,6 +688,8 @@ export const getImminentScheduleWaitMs = async (): Promise<number> => {
 
 export interface UpcomingReminderRunResult {
   sent: number;
+  studyStarted?: number;
+  studyActive?: boolean;
   scheduledDeletes: Array<{ chatId: number; messageId: number; delayMs: number }>;
 }
 
@@ -670,10 +705,17 @@ const REMINDER_INTERVAL_MS = 180_000; // 3 minutes
  * Sends a clean upcoming-test countdown reminder to groups with scheduled tests
  * approaching today, refreshing every ~3 minutes and auto-deleting each reminder
  * after 3 minutes so group chats stay clutter-free until the test begins.
+ * Within 60 minutes of start time, upgrades automatically into the single-message
+ * Live Study Mode (editing in-place every 15s with question explanations).
  */
 export const runUpcomingTestReminders =
   async (): Promise<UpcomingReminderRunResult> => {
-    const output: UpcomingReminderRunResult = { sent: 0, scheduledDeletes: [] };
+    const output: UpcomingReminderRunResult = {
+      sent: 0,
+      studyStarted: 0,
+      studyActive: false,
+      scheduledDeletes: [],
+    };
     try {
       const botConfig = await getServerBotConfig();
       const token = botConfig.botToken || process.env.TELEGRAM_BOT_TOKEN || "";
@@ -692,7 +734,7 @@ export const runUpcomingTestReminders =
       // Group soonest upcoming pending schedule per targetGroupId
       const soonestByGroup = new Map<
         string,
-        { schedule: ScheduledDailyTest; minutesLeft: number }
+        { schedule: ScheduledDailyTest; minutesLeft: number; targetDay: string; windowMin: number }
       >();
 
       for (const s of schedules) {
@@ -714,18 +756,28 @@ export const runUpcomingTestReminders =
           s.reminderMinutesBefore === undefined
             ? 60
             : Math.max(0, Number(s.reminderMinutesBefore));
-        if (windowMin === 0 || minutesLeft > windowMin) continue;
+        const wantsStudy = s.preTestStudyEnabled !== false;
+        const effectiveWindow = Math.max(
+          windowMin,
+          wantsStudy ? PRETEST_STUDY_WINDOW_MINUTES : 0
+        );
+        if (effectiveWindow === 0 || minutesLeft > effectiveWindow) continue;
 
         const groupId = String(s.targetGroupId || botConfig.targetGroupId || "").trim();
         if (!groupId) continue;
 
         const prev = soonestByGroup.get(groupId);
         if (!prev || minutesLeft < prev.minutesLeft) {
-          soonestByGroup.set(groupId, { schedule: s, minutesLeft });
+          soonestByGroup.set(groupId, {
+            schedule: s,
+            minutesLeft,
+            targetDay,
+            windowMin,
+          });
         }
       }
 
-      for (const [groupId, { schedule, minutesLeft }] of Array.from(
+      for (const [groupId, { schedule, minutesLeft, targetDay, windowMin }] of Array.from(
         soonestByGroup.entries()
       )) {
         // Never send an upcoming reminder while a live quiz is already running in this group
@@ -734,6 +786,31 @@ export const runUpcomingTestReminders =
             String(sess.chatId) === groupId && sess.status === "active"
         );
         if (hasActiveQuiz) continue;
+
+        // Within 1 hour before test start, launch single-message 15s Live Study Revision Feed
+        if (
+          schedule.preTestStudyEnabled !== false &&
+          minutesLeft <= PRETEST_STUDY_WINDOW_MINUTES
+        ) {
+          const studyRes = await ensurePreTestStudyForSchedule({
+            token,
+            groupId,
+            schedule,
+            targetDay,
+            buildQuiz: buildQuizFromSchedule,
+          }).catch(() => ({ active: false, startedNew: false }));
+
+          if (studyRes.active) {
+            output.studyActive = true;
+            if (studyRes.startedNew) {
+              output.studyStarted = (output.studyStarted || 0) + 1;
+            }
+            continue;
+          }
+        }
+
+        // Fallback to plain countdown reminder only if enabled & inside its window
+        if (windowMin === 0 || minutesLeft > windowMin) continue;
 
         const prevReminder = existingReminders.find(
           (r) => r.groupId === groupId

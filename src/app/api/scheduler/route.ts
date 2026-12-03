@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAdminRequest, unauthorized } from "@/lib/adminAuth";
 import {
+  clearPreTestStudyByScheduleId,
   deleteServerSchedule,
   getAllServerSchedules,
+  getServerBotConfig,
   getServerCronHealth,
   saveServerSchedule,
 } from "@/lib/serverStorage";
+import { deleteTelegramMessageSafe } from "@/lib/telegramBotEngine";
 import { ScheduledDailyTest } from "@/types";
 
 export const dynamic = "force-dynamic";
@@ -123,6 +126,12 @@ const sanitizeSchedule = (
       reminderRaw !== undefined && Number.isFinite(reminderRaw)
         ? Math.max(0, Math.min(240, reminderRaw))
         : 60,
+    preTestStudyEnabled:
+      body?.preTestStudyEnabled !== undefined
+        ? Boolean(body.preTestStudyEnabled)
+        : existing?.preTestStudyEnabled !== undefined
+        ? Boolean(existing.preTestStudyEnabled)
+        : true,
     lastRunAt:
       existing && scheduledTime !== existing.scheduledTime
         ? undefined
@@ -155,6 +164,34 @@ export async function POST(req: NextRequest) {
     const existing = id ? schedules.find((s) => s.id === id) : undefined;
     const schedule = sanitizeSchedule(body, existing);
     await saveServerSchedule(schedule);
+
+    if (
+      !schedule.isActive ||
+      schedule.preTestStudyEnabled === false ||
+      (existing &&
+        (existing.scheduledTime !== schedule.scheduledTime ||
+          existing.specificTestCode !== schedule.specificTestCode ||
+          existing.mode !== schedule.mode ||
+          existing.questionCount !== schedule.questionCount))
+    ) {
+      const removed = await clearPreTestStudyByScheduleId(schedule.id).catch(
+        () => []
+      );
+      if (removed.length > 0) {
+        const cfg = await getServerBotConfig().catch(() => null);
+        const token = cfg?.botToken || process.env.TELEGRAM_BOT_TOKEN || "";
+        if (token) {
+          await Promise.all(
+            removed
+              .filter((r) => r.messageId)
+              .map((r) =>
+                deleteTelegramMessageSafe(token, Number(r.groupId), r.messageId)
+              )
+          );
+        }
+      }
+    }
+
     return NextResponse.json({ ok: true, schedule });
   } catch (err: any) {
     return NextResponse.json(
@@ -182,5 +219,19 @@ export async function DELETE(req: NextRequest) {
   }
 
   await deleteServerSchedule(id);
+  const removed = await clearPreTestStudyByScheduleId(id).catch(() => []);
+  if (removed.length > 0) {
+    const cfg = await getServerBotConfig().catch(() => null);
+    const token = cfg?.botToken || process.env.TELEGRAM_BOT_TOKEN || "";
+    if (token) {
+      await Promise.all(
+        removed
+          .filter((r) => r.messageId)
+          .map((r) =>
+            deleteTelegramMessageSafe(token, Number(r.groupId), r.messageId)
+          )
+      );
+    }
+  }
   return NextResponse.json({ ok: true });
 }

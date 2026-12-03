@@ -1,5 +1,6 @@
 import { waitUntil } from "@vercel/functions";
 import {
+  getAllPreTestStudies,
   getAllSessions,
   getSessionTotalQuestions,
   saveSession,
@@ -12,6 +13,10 @@ import {
 } from "./telegramBotEngine";
 import { kvGetJson, kvSetJson } from "./kvStore";
 import { runDueSchedules } from "./scheduler";
+import {
+  advancePreTestStudies,
+  PRETEST_STUDY_INTERVAL_MS,
+} from "./preTestStudy";
 
 interface RunnerLease {
   runnerId: string;
@@ -158,7 +163,10 @@ export const runQuizAdvanceLoop = async (
 
     while (Date.now() - startTime < MAX_INVOCATION_DURATION_MS) {
       cycles++;
-      const sessions = await getAllSessions();
+      const [sessions, studies] = await Promise.all([
+        getAllSessions(),
+        getAllPreTestStudies().catch(() => []),
+      ]);
       const currentLoopNow = Date.now();
 
       // Filter active sessions and close any genuinely stuck/abandoned ones (>15m idle)
@@ -183,13 +191,21 @@ export const runQuizAdvanceLoop = async (
         activeSessions.push(s);
       }
 
-      if (activeSessions.length === 0) {
-        // No active sessions remain! Clear lease and stop immediately.
+      const activeStudies = studies.filter(
+        (r) =>
+          Array.isArray(r.items) &&
+          r.items.length > 0 &&
+          currentLoopNow < r.scheduledAtMs + 2 * 60 * 1000 &&
+          !activeSessions.some((s) => String(s.chatId) === r.groupId)
+      );
+
+      if (activeSessions.length === 0 && activeStudies.length === 0) {
+        // No active quizzes or pre-test study feeds remain! Clear lease and stop immediately.
         await kvSetJson(LEASE_KEY, null);
         break;
       }
 
-      // Calculate next due timestamp across all active sessions
+      // Calculate next due timestamp across all active sessions & pre-test study feeds
       let minDueAt = Infinity;
 
       for (const session of activeSessions) {
@@ -213,35 +229,61 @@ export const runQuizAdvanceLoop = async (
         }
       }
 
+      for (const study of activeStudies) {
+        if (currentLoopNow >= study.scheduledAtMs) {
+          minDueAt = Math.min(minDueAt, currentLoopNow);
+        } else {
+          const nextEditAt = Math.min(
+            study.scheduledAtMs,
+            study.lastEditedAtMs + PRETEST_STUDY_INTERVAL_MS
+          );
+          minDueAt = Math.min(minDueAt, nextEditAt);
+        }
+      }
+
       // If something is due right now (or within 40ms)
       if (minDueAt <= currentLoopNow + 40) {
-        const adv = await advanceQuizSessions().catch((err) => {
-          console.warn("[quizRunner] advanceQuizSessions error:", err);
-          return { sent: 0, errors: [err?.message || "Advance error"] };
-        });
-        advancedTotal += adv.sent;
+        if (activeSessions.length > 0) {
+          const adv = await advanceQuizSessions().catch((err) => {
+            console.warn("[quizRunner] advanceQuizSessions error:", err);
+            return { sent: 0, errors: [err?.message || "Advance error"] };
+          });
+          advancedTotal += adv.sent;
 
-        const fin = await finalizeDueSessions().catch((err) => {
-          console.warn("[quizRunner] finalizeDueSessions error:", err);
-          return 0;
-        });
-        finalizedTotal += fin;
+          const fin = await finalizeDueSessions().catch((err) => {
+            console.warn("[quizRunner] finalizeDueSessions error:", err);
+            return 0;
+          });
+          finalizedTotal += fin;
 
-        // If a quiz just finished, immediately launch any queued scheduled test waiting for the group
-        if (fin > 0) {
-          await runDueSchedules(hostOrigin).catch(() => {});
+          // If a quiz just finished, immediately launch any queued scheduled test waiting for the group
+          if (fin > 0) {
+            await runDueSchedules(hostOrigin).catch(() => {});
+          }
+        }
+
+        if (activeStudies.length > 0) {
+          const studyDueToStart = activeStudies.some(
+            (r) => Date.now() >= r.scheduledAtMs - 500
+          );
+          if (studyDueToStart) {
+            await runDueSchedules(hostOrigin).catch(() => {});
+          }
+          await advancePreTestStudies().catch((err) => {
+            console.warn("[quizRunner] advancePreTestStudies error:", err);
+          });
         }
 
         // Renew lease
         await kvSetJson(LEASE_KEY, {
           runnerId,
-          expiresAt: Date.now() + 15_000,
+          expiresAt: Date.now() + 20_000,
           startedAt: new Date(startTime).toISOString(),
           updatedAt: new Date().toISOString(),
         });
 
         // Small pause for state persistence
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 150));
         continue;
       }
 
@@ -263,25 +305,38 @@ export const runQuizAdvanceLoop = async (
         runnerId,
         expiresAt:
           Date.now() +
-          Math.max(15_000, Math.min(delayUntilDue + 5000, 25_000)),
+          Math.max(20_000, Math.min(delayUntilDue + 8000, 30_000)),
         startedAt: new Date(startTime).toISOString(),
         updatedAt: new Date().toISOString(),
       });
 
-      // Sleep precisely towards due time in chunks of at most 1000ms
-      const sleepStep = Math.max(20, Math.min(delayUntilDue, 1000));
+      // Sleep precisely towards due time: 1s ticks during active quizzes, up to 15s during study-only mode
+      const maxSleepChunk =
+        activeSessions.length > 0 ? 1000 : PRETEST_STUDY_INTERVAL_MS;
+      const sleepStep = Math.max(20, Math.min(delayUntilDue, maxSleepChunk));
       await new Promise((r) => setTimeout(r, sleepStep));
     }
 
-    // Check if any active sessions STILL remain after loop exit
+    // Check if any active sessions or pre-test study feeds STILL remain after loop exit
     if (!chained) {
-      const postSessions = await getAllSessions();
-      const stillActive = postSessions.some(
-        (s) =>
-          s.status === "active" &&
-          (s.polls.length < getSessionTotalQuestions(s) ||
-            !s.leaderboardSentAt)
-      );
+      const [postSessions, postStudies] = await Promise.all([
+        getAllSessions(),
+        getAllPreTestStudies().catch(() => []),
+      ]);
+      const postNow = Date.now();
+      const stillActive =
+        postSessions.some(
+          (s) =>
+            s.status === "active" &&
+            (s.polls.length < getSessionTotalQuestions(s) ||
+              !s.leaderboardSentAt)
+        ) ||
+        postStudies.some(
+          (r) =>
+            Array.isArray(r.items) &&
+            r.items.length > 0 &&
+            postNow < r.scheduledAtMs
+        );
       if (stillActive) {
         await kvSetJson(LEASE_KEY, null);
         await dispatchNextRunnerInvocation(hostOrigin);
@@ -308,8 +363,19 @@ export const triggerQuizRunner = async (
   hostOrigin?: string
 ): Promise<void> => {
   try {
-    const sessions = await getAllSessions();
-    const hasActive = sessions.some((s) => s.status === "active");
+    const [sessions, studies] = await Promise.all([
+      getAllSessions(),
+      getAllPreTestStudies().catch(() => []),
+    ]);
+    const now = Date.now();
+    const hasActive =
+      sessions.some((s) => s.status === "active") ||
+      studies.some(
+        (r) =>
+          Array.isArray(r.items) &&
+          r.items.length > 0 &&
+          now < r.scheduledAtMs
+      );
     if (!hasActive) return;
 
     safeWaitUntil(runQuizAdvanceLoop(hostOrigin));

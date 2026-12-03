@@ -31,6 +31,8 @@ import {
   recordSessionPollAnswer,
   getAllUpcomingReminders,
   clearUpcomingReminder,
+  getPreTestStudyForGroup,
+  clearPreTestStudy,
 } from "./serverStorage";
 import { acquireRedisLock, releaseRedisLock } from "./kvStore";
 
@@ -237,6 +239,23 @@ export const sendMessageAndGetId = async (
   }
 };
 
+export const clearGroupPreTestStudy = async (
+  token: string,
+  chatId: number | string
+): Promise<void> => {
+  try {
+    const groupKey = String(chatId);
+    const match = await getPreTestStudyForGroup(groupKey);
+    if (!match) return;
+    if (match.messageId && token) {
+      await deleteTelegramMessageSafe(token, Number(chatId), match.messageId);
+    }
+    await clearPreTestStudy(groupKey);
+  } catch {
+    // Ignore errors cleanly
+  }
+};
+
 export const clearGroupUpcomingReminder = async (
   token: string,
   chatId: number | string
@@ -430,6 +449,52 @@ const sendMessage = async (
 ): Promise<boolean> => {
   const res = await sendMessageWithResult(ctx, text, replyMarkup);
   return res.ok;
+};
+
+export const editMessageTextDetailed = async (
+  token: string,
+  chatId: number | string,
+  messageId: number,
+  text: string,
+  replyMarkup?: any
+): Promise<{
+  ok: boolean;
+  notModified?: boolean;
+  messageGone?: boolean;
+  retryAfterSec?: number;
+  description?: string;
+}> => {
+  const payload: Record<string, any> = {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  const res = await callTelegram(token, "editMessageText", payload);
+  if (res.ok) return { ok: true };
+  const desc = String(res.description || "");
+  const lower = desc.toLowerCase();
+  if (lower.includes("message is not modified")) {
+    return { ok: true, notModified: true, description: desc };
+  }
+  if (
+    lower.includes("message to edit not found") ||
+    lower.includes("message_id_invalid") ||
+    lower.includes("message can't be edited")
+  ) {
+    return { ok: false, messageGone: true, description: desc };
+  }
+  const retryMatch = /retry after\s+(\d+)/i.exec(desc);
+  const retryAfter = Number(
+    (res as any)?.parameters?.retry_after || (retryMatch ? retryMatch[1] : 0)
+  );
+  return {
+    ok: false,
+    retryAfterSec: retryAfter > 0 ? retryAfter : undefined,
+    description: desc,
+  };
 };
 
 const editMessageText = async (
@@ -1399,8 +1464,11 @@ const startQuizSession = async (
     participants: {},
   };
   await saveSessionWithRetry(session, 3);
-  // Clear any active upcoming test reminder message in this group now that the test is starting
-  await clearGroupUpcomingReminder(ctx.token, ctx.chatId).catch(() => {});
+  // Clear any active upcoming test reminder or pre-test study message now that the test is starting
+  await Promise.all([
+    clearGroupUpcomingReminder(ctx.token, ctx.chatId).catch(() => {}),
+    clearGroupPreTestStudy(ctx.token, ctx.chatId).catch(() => {}),
+  ]);
 
   const renderIntroMessage = (secondsLeft: number) => {
     const header =

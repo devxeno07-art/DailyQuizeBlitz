@@ -129,6 +129,7 @@ export interface ScheduledDailyTest {
   lastRunDay?: string; // YYYY-MM-DD in Asia/Kolkata, prevents duplicate runs
   lastGeneratedCode?: string;
   reminderMinutesBefore?: number; // e.g. 60 = start reminding 60m before test; 0 = disabled
+  preTestStudyEnabled?: boolean; // default true: 1h before test, edits 1 message every 15s with explanations
   createdAt: string;
 }
 
@@ -138,6 +139,31 @@ export interface UpcomingReminderRecord {
   messageId: number;
   sentAt: string;
   deleteAt: number;
+}
+
+export interface PreTestStudyItem {
+  questionNumber: number;
+  explanation: string;
+}
+
+export interface PreTestStudyRecord {
+  groupId: string;
+  scheduleId: string;
+  targetDay: string; // YYYY-MM-DD (IST)
+  scheduledTime: string; // HH:mm
+  scheduledAtMs: number;
+  title: string;
+  subject?: string;
+  setHint?: string;
+  questionCount: number;
+  timePerQuestion: number;
+  preparedQuizCode: string;
+  messageId: number;
+  items: PreTestStudyItem[];
+  currentIndex: number;
+  round: number;
+  lastEditedAtMs: number;
+  createdAt: string;
 }
 
 export interface TestAttemptResult {

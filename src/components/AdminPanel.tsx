@@ -289,6 +289,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [schedDailyTime, setSchedDailyTime] = useState("21:00");
   const [schedTargetGroup, setSchedTargetGroup] = useState("");
   const [schedReminderMinutes, setSchedReminderMinutes] = useState<number>(60);
+  const [schedPreTestStudy, setSchedPreTestStudy] = useState<boolean>(true);
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
   const [lastDispatchedQuiz, setLastDispatchedQuiz] = useState<TelegramQuiz | null>(null);
   const [copiedDispatchedCode, setCopiedDispatchedCode] = useState(false);
@@ -725,6 +726,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       isActive: true,
       targetGroupId: schedTargetGroup.trim() || botConfig.targetGroupId || "",
       reminderMinutesBefore: schedReminderMinutes,
+      preTestStudyEnabled: schedPreTestStudy,
       createdAt: existingSched?.createdAt || new Date().toISOString(),
     };
     try {
@@ -769,6 +771,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setSchedReminderMinutes(
       s.reminderMinutesBefore === undefined ? 60 : s.reminderMinutesBefore
     );
+    setSchedPreTestStudy(s.preTestStudyEnabled !== false);
     const formEl = document.getElementById("schedule-form-container");
     if (formEl) formEl.scrollIntoView({ behavior: "smooth" });
   };
@@ -782,6 +785,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setSchedShuffle(true);
     setSchedUseSetProgression(false);
     setSchedReminderMinutes(60);
+    setSchedPreTestStudy(true);
   };
 
   const handleResetScheduleSetProgress = async (s: ScheduledDailyTest) => {
@@ -2668,6 +2672,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       <p className="text-[10px] text-amber-900/80">
                         જ્યાં સુધી ટેસ્ટ શરૂ ન થાય ત્યાં સુધી ગ્રૂપમાં કાઉન્ટડાઉન રિમાઇન્ડર મોકલાશે અને દરેક રિમાઇન્ડર ૩ મિનિટમાં આપોઆપ ડિલીટ થતું રહેશે.
                       </p>
+
+                      {/* 1-Hour Live Pre-Test Explanation Study Feed Toggle */}
+                      <label className="mt-2 pt-2.5 border-t border-amber-200/80 flex items-start gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={schedPreTestStudy}
+                          onChange={(e) => setSchedPreTestStudy(e.target.checked)}
+                          className="mt-0.5 w-4 h-4 rounded accent-emerald-600 cursor-pointer"
+                        />
+                        <div className="space-y-0.5">
+                          <div className="text-xs font-bold text-emerald-900 flex items-center gap-1.5 flex-wrap">
+                            <span>📖 પ્રી-ટેસ્ટ લાઈવ સમજૂતી રિવિઝન (1 કલાક પહેલાં • દર 15 સેકન્ડે Edit)</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                              NEW
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-emerald-900/80">
+                            ટેસ્ટના 1 કલાક પહેલાથી ગ્રૂપમાં એક જ મેસેજ દર 15 સેકન્ડે Edit થઈને આ જ ટેસ્ટના તમામ પ્રશ્નોની સમજૂતી (Explanations) વારાફરતી બતાવશે — કોઈ ચેટ સ્પામ નહીં!
+                          </p>
+                        </div>
+                      </label>
                     </div>
 
                     <div className="flex items-center justify-end gap-2 pt-2">
@@ -3092,6 +3117,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
                                 {s.shuffleQuestions !== false ? "🔀 શફલ" : "🔢 ક્રમ અનુસાર"}
                               </span>
+                              {s.preTestStudyEnabled !== false && (
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  📖 1h લાઈવ સમજૂતી (15s)
+                                </span>
+                              )}
                               {s.useSetProgression && (
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200 flex items-center gap-1">
                                   <span>🔁 આગામી: Set {(s.currentSetIndex || 0) + 1}</span>

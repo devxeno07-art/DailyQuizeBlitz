@@ -7,6 +7,7 @@ import {
   ServerOverviewStats,
   PaperSetDispatchRecord,
   UpcomingReminderRecord,
+  PreTestStudyRecord,
   UserProfile,
   Paper,
 } from "@/types";
@@ -913,6 +914,73 @@ export const clearUpcomingReminder = async (groupId: string): Promise<void> => {
       await kvSetJson(UPCOMING_REMINDERS_KEY, next);
     }
   });
+};
+
+// ==========================================
+// Pre-Test Live Study Feed (1-Hour 15s Explanation Ticker)
+// ==========================================
+
+const PRETEST_STUDY_KEY = "pretest_study.json";
+
+export const getAllPreTestStudies = async (): Promise<PreTestStudyRecord[]> => {
+  const list = await kvGetJson<PreTestStudyRecord[]>(PRETEST_STUDY_KEY, []);
+  return Array.isArray(list) ? list : [];
+};
+
+export const getPreTestStudyForGroup = async (
+  groupId: string
+): Promise<PreTestStudyRecord | null> => {
+  const clean = String(groupId || "").trim();
+  if (!clean) return null;
+  const all = await getAllPreTestStudies();
+  return all.find((r) => r.groupId === clean) || null;
+};
+
+export const savePreTestStudy = async (
+  record: PreTestStudyRecord
+): Promise<void> => {
+  if (!record?.groupId) return;
+  await withKeyLock(PRETEST_STUDY_KEY, async () => {
+    const all = await getAllPreTestStudies();
+    const filtered = all.filter((r) => r.groupId !== record.groupId);
+    filtered.push(record);
+    await kvSetJson(PRETEST_STUDY_KEY, filtered);
+  });
+};
+
+export const clearPreTestStudy = async (groupId: string): Promise<void> => {
+  const clean = String(groupId || "").trim();
+  if (!clean) return;
+  await withKeyLock(PRETEST_STUDY_KEY, async () => {
+    const all = await getAllPreTestStudies();
+    const next = all.filter((r) => r.groupId !== clean);
+    if (next.length !== all.length) {
+      await kvSetJson(PRETEST_STUDY_KEY, next);
+    }
+  });
+};
+
+export const clearPreTestStudyByScheduleId = async (
+  scheduleId: string
+): Promise<PreTestStudyRecord[]> => {
+  const clean = String(scheduleId || "").trim();
+  if (!clean) return [];
+  const removed: PreTestStudyRecord[] = [];
+  await withKeyLock(PRETEST_STUDY_KEY, async () => {
+    const all = await getAllPreTestStudies();
+    const next: PreTestStudyRecord[] = [];
+    for (const r of all) {
+      if (r.scheduleId === clean) {
+        removed.push(r);
+      } else {
+        next.push(r);
+      }
+    }
+    if (removed.length > 0) {
+      await kvSetJson(PRETEST_STUDY_KEY, next);
+    }
+  });
+  return removed;
 };
 
 // ==========================================

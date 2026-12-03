@@ -13,6 +13,7 @@ import {
 import { acquireRedisLock } from "@/lib/kvStore";
 import { triggerQuizRunner, safeWaitUntil } from "@/lib/quizRunner";
 import { recordServerCronTick } from "@/lib/serverStorage";
+import { advancePreTestStudies } from "@/lib/preTestStudy";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -44,10 +45,18 @@ const runTick = async (req: NextRequest) => {
     })),
     runUpcomingTestReminders().catch(() => ({
       sent: 0,
+      studyStarted: 0,
+      studyActive: false,
       scheduledDeletes: [],
     })),
     processDuePendingDeletes().catch(() => 0),
   ]);
+
+  const studyStep = await advancePreTestStudies().catch(() => ({
+    edited: 0,
+    activeCount: 0,
+    minDueAt: Infinity,
+  }));
 
   // Schedule exact 3-minute auto-deletion for any newly sent upcoming reminders
   for (const item of reminders.scheduledDeletes) {
@@ -84,6 +93,9 @@ const runTick = async (req: NextRequest) => {
     finalizedSessions: finalized,
     scheduler: schedules,
     upcomingRemindersSent: reminders.sent,
+    preTestStudyStarted: reminders.studyStarted || 0,
+    preTestStudyEdits: studyStep.edited,
+    preTestStudyActive: studyStep.activeCount,
     deletedMessages: deletedMsgs,
     imminentScheduleWaitMs: imminentWaitMs,
     ranAt: new Date().toISOString(),

@@ -753,7 +753,9 @@ export const acquireRedisLock = async (
       lockKey.startsWith("poll_send:") ||
       lockKey.startsWith("poll_claim:") ||
       lockKey.startsWith("finalize:") ||
-      lockKey.startsWith("finalize_claim:");
+      lockKey.startsWith("finalize_claim:") ||
+      lockKey.startsWith("pretest_init:") ||
+      lockKey.startsWith("pretest_edit:");
     if (isCritical) return false;
   }
 
