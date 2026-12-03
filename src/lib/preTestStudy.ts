@@ -1,17 +1,17 @@
 /**
  * Pre-Test 1-Hour Live Explanation Revision Feed.
  *
- * Starting 60 minutes before a scheduled test begins, pre-builds the exact quiz
- * that will run, posts ONE message in the group, and edits that same message
- * every 15 seconds to cycle through every question's explanation so students
- * can revise calmly without chat spam.
+ * Starting 60 minutes before a scheduled test begins, collects ALL explanations
+ * from the scheduled test's full candidate pool, posts ONE clean study message
+ * in the group, and edits that same message in-place every 15 seconds (with
+ * live countdown ticks 15s -> 10s -> 05s) in a continuous loop until the test starts.
  */
 
 import {
   PreTestStudyItem,
   PreTestStudyRecord,
+  Question,
   ScheduledDailyTest,
-  TelegramQuiz,
 } from "@/types";
 import {
   clearPreTestStudy,
@@ -21,11 +21,9 @@ import {
   getPreTestStudyForGroup,
   getServerBotConfig,
   savePreTestStudy,
-  saveServerQuiz,
 } from "./serverStorage";
 import { acquireRedisLock, releaseRedisLock } from "./kvStore";
 import {
-  clearGroupUpcomingReminder,
   deleteTelegramMessageSafe,
   editMessageTextDetailed,
   sendMessageAndGetId,
@@ -33,6 +31,7 @@ import {
 
 export const PRETEST_STUDY_INTERVAL_MS = 15_000;
 export const PRETEST_STUDY_WINDOW_MINUTES = 60;
+const MAX_STUDY_EXPLANATIONS = 350; // Covers >87 minutes of unique 15s slides while keeping storage fast
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "")
@@ -44,16 +43,6 @@ const truncateText = (value: string, maxLen: number): string => {
   const clean = String(value || "").trim();
   if (clean.length <= maxLen) return clean;
   return `${clean.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
-};
-
-const formatTime12h = (time24: string): string => {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(String(time24 || "").trim());
-  if (!match) return time24;
-  const h = Number(match[1]) % 24;
-  const m = match[2];
-  const suffix = h >= 12 ? "PM" : "AM";
-  const h12 = h % 12 === 0 ? 12 : h % 12;
-  return `${h12}:${m} ${suffix}`;
 };
 
 export const computeScheduledUtcMs = (
@@ -68,71 +57,55 @@ export const computeScheduledUtcMs = (
   return Number.isFinite(ts) ? ts : Date.now() + 60 * 60 * 1000;
 };
 
-const buildProgressBar = (currentOneBased: number, total: number): string => {
-  const safeTotal = Math.max(1, total);
-  const ratio = Math.min(1, Math.max(0, currentOneBased / safeTotal));
-  const filled = Math.round(ratio * 10);
-  const pct = Math.round(ratio * 100);
-  return `${"▓".repeat(filled)}${"░".repeat(10 - filled)} ${pct}%`;
-};
-
 export const renderPreTestStudyMessage = (
   record: PreTestStudyRecord,
-  nowMs = Date.now()
+  secondsLeft = 15
 ): string => {
   const total = Math.max(1, record.items.length);
   const idx = Math.max(0, Math.min(total - 1, record.currentIndex));
   const item = record.items[idx] || record.items[0];
-  const msLeft = Math.max(0, record.scheduledAtMs - nowMs);
-  const minsLeft = Math.ceil(msLeft / 60_000);
-
-  let countdownLabel = "થોડી જ ક્ષણોમાં શરૂ!";
-  if (minsLeft >= 60) {
-    const hrs = Math.floor(minsLeft / 60);
-    const rem = minsLeft % 60;
-    countdownLabel = `${hrs} કલાક${rem > 0 ? ` ${rem} મિનિટ` : ""} બાકી`;
-  } else if (minsLeft > 0) {
-    countdownLabel = `${minsLeft} મિનિટ બાકી`;
-  }
-
-  const roundTag = record.round > 1 ? `  •  🔁 રાઉન્ડ ${record.round}` : "";
-  const timeFormatted = formatTime12h(record.scheduledTime);
-  const progress = buildProgressBar(idx + 1, total);
+  const secLabel = String(Math.max(1, Math.min(15, Math.round(secondsLeft)))).padStart(
+    2,
+    "0"
+  );
   const explanationHtml = escapeHtml(
-    truncateText(item?.explanation || "", 3000)
+    truncateText(item?.explanation || "", 3200)
   );
 
   return (
-    `📖 <b>પ્રી-ટેસ્ટ લાઈવ રિવિઝન (Live Study Mode)</b> ✨\n\n` +
-    `📝 <b>ટેસ્ટ:</b> ${escapeHtml(record.title)}${escapeHtml(record.setHint || "")}\n` +
+    `📖 <b>પ્રી-ટેસ્ટ લાઈવ રિવિઝન</b>  ✨\n\n` +
+    `📝 <b>ટેસ્ટ:</b> <b>${escapeHtml(record.title)}${escapeHtml(
+      record.setHint || ""
+    )}</b>\n` +
     (record.subject
-      ? `📚 <b>વિષય:</b> ${escapeHtml(record.subject)}\n`
+      ? `📚 <b>વિષય:</b> <b>${escapeHtml(record.subject)}</b>\n`
       : "") +
-    `🕒 <b>સમય:</b> ${timeFormatted} IST  •  ⏳ <b>${countdownLabel}</b>\n` +
-    `📊 <b>કુલ પ્રશ્નો:</b> ${record.questionCount} MCQs  •  ⏱ <b>${record.timePerQuestion} સે./પ્રશ્ન</b>\n\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n` +
-    `💡 <b>સમજૂતી (Explanation) — ${idx + 1} / ${total}</b>${roundTag}\n` +
-    `<code>${progress}</code>\n\n` +
-    `${explanationHtml}\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n\n` +
-    `🔄 <i>દર 15 સેકન્ડે આ જ મેસેજ Edit થઈને નવી સમજૂતી બતાવશે — ટેસ્ટ શરૂ થાય તે પહેલાં વાંચી લો!</i> 🎯`
+    `\n💡 <b>સમજૂતી (Explanation):-</b>\n\n` +
+    `<blockquote><b>${explanationHtml}</b></blockquote>\n\n` +
+    `⏰ <b>${secLabel} સેકન્ડ</b> — <i>ટેસ્ટ શરૂ થાય તે પહેલાં વાંચી લો!</i>`
   );
 };
 
+export interface StudyPoolPayload {
+  title: string;
+  subject: string;
+  setHint: string;
+  questions: Question[];
+}
+
 /**
  * Ensures an active 1-hour pre-test live study message is running for a group's
- * upcoming scheduled test. Returns `active: true` if handled via study mode,
- * or `active: false` if the quiz has no explanations (caller falls back to
- * standard countdown reminder).
+ * upcoming scheduled test using ALL candidate explanations from that test/pool.
+ * Runs side-by-side with the normal upcoming countdown reminder.
  */
 export const ensurePreTestStudyForSchedule = async (params: {
   token: string;
   groupId: string;
   schedule: ScheduledDailyTest;
   targetDay: string;
-  buildQuiz: (schedule: ScheduledDailyTest) => Promise<TelegramQuiz | null>;
+  loadStudyPool: (schedule: ScheduledDailyTest) => Promise<StudyPoolPayload | null>;
 }): Promise<{ active: boolean; startedNew: boolean }> => {
-  const { token, groupId, schedule, targetDay, buildQuiz } = params;
+  const { token, groupId, schedule, targetDay, loadStudyPool } = params;
   const existing = await getPreTestStudyForGroup(groupId);
 
   if (
@@ -148,12 +121,10 @@ export const ensurePreTestStudyForSchedule = async (params: {
   const initLockKey = `pretest_init:${groupId}:${schedule.id}:${targetDay}`;
   const gotLock = await acquireRedisLock(initLockKey, 60_000);
   if (!gotLock) {
-    // Another tick is initializing this exact study board right now
     return { active: true, startedNew: false };
   }
 
   try {
-    // Re-check inside distributed lock
     const recheck = await getPreTestStudyForGroup(groupId);
     if (
       recheck &&
@@ -165,37 +136,39 @@ export const ensurePreTestStudyForSchedule = async (params: {
       return { active: true, startedNew: false };
     }
 
-    // Build and persist the EXACT quiz that will run at scheduledTime
-    const quiz = await buildQuiz(schedule);
-    if (!quiz || !Array.isArray(quiz.questions) || quiz.questions.length === 0) {
+    const poolData = await loadStudyPool(schedule);
+    if (!poolData || !Array.isArray(poolData.questions) || poolData.questions.length === 0) {
       return { active: false, startedNew: false };
     }
 
-    const items: PreTestStudyItem[] = quiz.questions
-      .map((q, index) => ({
-        questionNumber: index + 1,
-        explanation: String(q.explanation || "").trim(),
-      }))
-      .filter((entry) => entry.explanation.length > 0);
+    // Collect ALL unique non-empty explanations from the entire candidate test/pool
+    const seenExp = new Set<string>();
+    const items: PreTestStudyItem[] = [];
+    for (let i = 0; i < poolData.questions.length; i++) {
+      const exp = String(poolData.questions[i]?.explanation || "").trim();
+      if (!exp) continue;
+      const normKey = exp.toLowerCase().replace(/\s+/g, " ");
+      if (seenExp.has(normKey)) continue;
+      seenExp.add(normKey);
+      items.push({
+        questionNumber: i + 1,
+        explanation: exp,
+      });
+      if (items.length >= MAX_STUDY_EXPLANATIONS) break;
+    }
 
     if (items.length === 0) {
       return { active: false, startedNew: false };
     }
 
-    // Persist pre-built quiz so dispatchSchedule() launches the exact same questions
-    await saveServerQuiz(quiz);
-
-    // Clean up any stale study card or plain reminder currently in this group
+    // Clean up any stale study message from an older schedule/day in this group
+    // (keep the normal upcoming reminder intact so both run together!)
     if (recheck?.messageId) {
       await deleteTelegramMessageSafe(token, Number(groupId), recheck.messageId);
     }
-    await clearGroupUpcomingReminder(token, groupId).catch(() => {});
 
     const nowMs = Date.now();
     const scheduledAtMs = computeScheduledUtcMs(targetDay, schedule.scheduledTime);
-    const setHint = schedule.useSetProgression
-      ? ` (Set ${(schedule.currentSetIndex || 0) + 1})`
-      : "";
 
     const draft: PreTestStudyRecord = {
       groupId,
@@ -203,12 +176,11 @@ export const ensurePreTestStudyForSchedule = async (params: {
       targetDay,
       scheduledTime: schedule.scheduledTime,
       scheduledAtMs,
-      title: schedule.title || quiz.title,
-      subject: schedule.subject || quiz.subject,
-      setHint,
-      questionCount: quiz.questions.length,
-      timePerQuestion: quiz.timePerQuestion || schedule.timePerQuestion || 30,
-      preparedQuizCode: quiz.code,
+      title: poolData.title,
+      subject: poolData.subject,
+      setHint: poolData.setHint,
+      questionCount: schedule.questionCount || poolData.questions.length,
+      timePerQuestion: schedule.timePerQuestion || 30,
       messageId: 0,
       items,
       currentIndex: 0,
@@ -217,7 +189,7 @@ export const ensurePreTestStudyForSchedule = async (params: {
       createdAt: new Date(nowMs).toISOString(),
     };
 
-    const initialText = renderPreTestStudyMessage(draft, nowMs);
+    const initialText = renderPreTestStudyMessage(draft, 15);
     const sent = await sendMessageAndGetId(token, groupId, initialText);
     if (!sent.ok || !sent.messageId) {
       return { active: false, startedNew: false };
@@ -232,17 +204,48 @@ export const ensurePreTestStudyForSchedule = async (params: {
 };
 
 /**
+ * Lightweight live-countdown edit (10s / 05s) on active study messages
+ * without writing to Supabase. Keeps Telegram edits comfortably under
+ * the 20 edits/minute group limit (12 edits/min total).
+ */
+export const tickPreTestStudyCountdown = async (
+  records: PreTestStudyRecord[],
+  secondsLeft: number
+): Promise<void> => {
+  if (!Array.isArray(records) || records.length === 0) return;
+  const config = await getServerBotConfig().catch(() => null);
+  const token = config?.botToken || process.env.TELEGRAM_BOT_TOKEN || "";
+  if (!token) return;
+
+  const now = Date.now();
+  await Promise.all(
+    records.map(async (record) => {
+      if (!record.messageId || now >= record.scheduledAtMs) return;
+      const text = renderPreTestStudyMessage(record, secondsLeft);
+      await editMessageTextDetailed(
+        token,
+        Number(record.groupId),
+        record.messageId,
+        text
+      ).catch(() => {});
+    })
+  );
+};
+
+/**
  * Advances all active pre-test study messages whose 15-second interval has
- * elapsed by editing the SAME message in-place with the next explanation.
+ * elapsed by editing the SAME message in-place with the next explanation,
+ * looping seamlessly until the scheduled test begins.
  */
 export const advancePreTestStudies = async (): Promise<{
   edited: number;
   activeCount: number;
   minDueAt: number;
+  updatedRecords: PreTestStudyRecord[];
 }> => {
   const studies = await getAllPreTestStudies();
   if (studies.length === 0) {
-    return { edited: 0, activeCount: 0, minDueAt: Infinity };
+    return { edited: 0, activeCount: 0, minDueAt: Infinity, updatedRecords: [] };
   }
 
   const [config, sessions, schedules] = await Promise.all([
@@ -252,13 +255,14 @@ export const advancePreTestStudies = async (): Promise<{
   ]);
   const token = config.botToken || process.env.TELEGRAM_BOT_TOKEN || "";
   if (!token) {
-    return { edited: 0, activeCount: 0, minDueAt: Infinity };
+    return { edited: 0, activeCount: 0, minDueAt: Infinity, updatedRecords: [] };
   }
 
   const now = Date.now();
   let edited = 0;
   let activeCount = 0;
   let minDueAt = Infinity;
+  const updatedRecords: PreTestStudyRecord[] = [];
 
   for (const record of studies) {
     const sched = schedules.find((s) => s.id === record.scheduleId);
@@ -272,8 +276,6 @@ export const advancePreTestStudies = async (): Promise<{
       sched.preTestStudyEnabled === false ||
       sched.lastRunDay === record.targetDay;
 
-    // Clean up immediately if quiz already started, schedule disabled/deleted,
-    // or more than 2 minutes past scheduled start time.
     if (
       hasActiveQuiz ||
       scheduleInvalid ||
@@ -292,7 +294,6 @@ export const advancePreTestStudies = async (): Promise<{
       continue;
     }
 
-    // Stop editing right when start time arrives so scheduled test launches cleanly
     if (now >= record.scheduledAtMs) {
       continue;
     }
@@ -301,6 +302,7 @@ export const advancePreTestStudies = async (): Promise<{
     if (now < dueAt) {
       activeCount += 1;
       minDueAt = Math.min(minDueAt, dueAt);
+      updatedRecords.push(record);
       continue;
     }
 
@@ -330,6 +332,7 @@ export const advancePreTestStudies = async (): Promise<{
           minDueAt,
           fresh.lastEditedAtMs + PRETEST_STUDY_INTERVAL_MS
         );
+        updatedRecords.push(fresh);
         continue;
       }
 
@@ -343,7 +346,7 @@ export const advancePreTestStudies = async (): Promise<{
         lastEditedAtMs: freshNow,
       };
 
-      const nextText = renderPreTestStudyMessage(updated, freshNow);
+      const nextText = renderPreTestStudyMessage(updated, 15);
       const editRes = await editMessageTextDetailed(
         token,
         Number(updated.groupId),
@@ -356,8 +359,8 @@ export const advancePreTestStudies = async (): Promise<{
         edited += 1;
         activeCount += 1;
         minDueAt = Math.min(minDueAt, freshNow + PRETEST_STUDY_INTERVAL_MS);
+        updatedRecords.push(updated);
       } else if (editRes.messageGone) {
-        // Message was deleted manually in the group — repost once so students still see it
         const resent = await sendMessageAndGetId(
           token,
           updated.groupId,
@@ -369,6 +372,7 @@ export const advancePreTestStudies = async (): Promise<{
           edited += 1;
           activeCount += 1;
           minDueAt = Math.min(minDueAt, freshNow + PRETEST_STUDY_INTERVAL_MS);
+          updatedRecords.push(updated);
         }
       } else if (editRes.retryAfterSec) {
         updated.lastEditedAtMs = freshNow + editRes.retryAfterSec * 1000;
@@ -389,5 +393,5 @@ export const advancePreTestStudies = async (): Promise<{
     }
   }
 
-  return { edited, activeCount, minDueAt };
+  return { edited, activeCount, minDueAt, updatedRecords };
 };

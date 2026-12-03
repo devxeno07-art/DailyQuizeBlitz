@@ -16,6 +16,7 @@ import { runDueSchedules } from "./scheduler";
 import {
   advancePreTestStudies,
   PRETEST_STUDY_INTERVAL_MS,
+  tickPreTestStudyCountdown,
 } from "./preTestStudy";
 
 interface RunnerLease {
@@ -310,11 +311,35 @@ export const runQuizAdvanceLoop = async (
         updatedAt: new Date().toISOString(),
       });
 
-      // Sleep precisely towards due time: 1s ticks during active quizzes, up to 15s during study-only mode
-      const maxSleepChunk =
-        activeSessions.length > 0 ? 1000 : PRETEST_STUDY_INTERVAL_MS;
-      const sleepStep = Math.max(20, Math.min(delayUntilDue, maxSleepChunk));
-      await new Promise((r) => setTimeout(r, sleepStep));
+      // Sleep precisely towards due time:
+      // - During active quizzes: 1s ticks for 100ms poll precision
+      // - During pre-test study-only mode: tick live countdown (15s -> 10s -> 05s) without extra DB writes
+      if (activeSessions.length > 0) {
+        const sleepStep = Math.max(20, Math.min(delayUntilDue, 1000));
+        await new Promise((r) => setTimeout(r, sleepStep));
+      } else {
+        const targetEnd = Math.min(
+          minDueAt,
+          startTime + MAX_INVOCATION_DURATION_MS - 400
+        );
+        const tickTargets = [10, 5];
+        for (const secMark of tickTargets) {
+          const tickAt = minDueAt - secMark * 1000;
+          const waitToTick = tickAt - Date.now();
+          if (waitToTick > 250 && tickAt < targetEnd - 500) {
+            await new Promise((r) => setTimeout(r, waitToTick));
+            if (Date.now() < targetEnd - 300) {
+              await tickPreTestStudyCountdown(activeStudies, secMark).catch(
+                () => {}
+              );
+            }
+          }
+        }
+        const finalWait = targetEnd - Date.now();
+        if (finalWait > 20) {
+          await new Promise((r) => setTimeout(r, finalWait));
+        }
+      }
     }
 
     // Check if any active sessions or pre-test study feeds STILL remain after loop exit

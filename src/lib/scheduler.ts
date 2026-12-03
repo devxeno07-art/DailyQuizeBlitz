@@ -19,9 +19,7 @@ import {
   getAllSessions,
   getAllUpcomingReminders,
   getPaperByIdOrCodeFromServer,
-  getPreTestStudyForGroup,
   getServerBotConfig,
-  getServerQuizByCode,
   removePendingDelete,
   savePaperSetDispatch,
   saveServerQuiz,
@@ -239,6 +237,108 @@ const mergeQuizAndPaperSources = (
   }
 
   return [...Array.from(byPaperId.values()), ...extras];
+};
+
+export const collectAllStudyPoolForSchedule = async (
+  schedule: ScheduledDailyTest
+): Promise<{
+  title: string;
+  subject: string;
+  setHint: string;
+  questions: Question[];
+} | null> => {
+  let pool: TelegramQuiz[] = [];
+
+  if (schedule.mode === "specific_test") {
+    const directPaper = await getPaperByIdOrCodeFromServer(
+      schedule.specificPaperId,
+      schedule.specificTestCode
+    ).catch(() => null);
+
+    if (
+      directPaper &&
+      Array.isArray(directPaper.questions) &&
+      directPaper.questions.length > 0
+    ) {
+      pool = [paperToQuizAdapter(directPaper)];
+    } else {
+      const [loadedQuizzes, papers] = await Promise.all([
+        getAllServerQuizzes().catch(() => [] as TelegramQuiz[]),
+        getAllServerPapers().catch(() => [] as Paper[]),
+      ]);
+      pool = mergeQuizAndPaperSources(loadedQuizzes, papers);
+    }
+  } else {
+    const papers = await getAllServerPapers().catch(() => [] as Paper[]);
+    if (papers.length > 0) {
+      pool = mergeQuizAndPaperSources([], papers);
+    } else {
+      const loadedQuizzes = await getAllServerQuizzes().catch(
+        () => [] as TelegramQuiz[]
+      );
+      pool = mergeQuizAndPaperSources(loadedQuizzes, []);
+    }
+  }
+
+  const candidates = collectCandidateQuestions(pool, schedule);
+  if (candidates.length === 0) return null;
+
+  let scoped = candidates;
+  let setHint = "";
+
+  if (schedule.mode === "specific_test" && schedule.useSetProgression) {
+    const requested = Math.max(
+      1,
+      Math.min(Number(schedule.questionCount) || 20, candidates.length)
+    );
+    const totalSets = Math.ceil(candidates.length / requested);
+    const setIdx =
+      Math.max(0, Number(schedule.currentSetIndex) || 0) % totalSets;
+    const startIdx = setIdx * requested;
+    const endIdx = Math.min(candidates.length, startIdx + requested);
+    scoped = candidates.slice(startIdx, endIdx);
+    setHint = ` (Set ${setIdx + 1})`;
+  }
+
+  let defaultTitle = "ડેઇલી મેગા મોક ટેસ્ટ";
+  let subjectLabel = "ડેઇલી મિક્સ ઓલ વિષય";
+
+  if (schedule.mode === "specific_test") {
+    const matched = pool.find(
+      (q) =>
+        (schedule.specificTestCode &&
+          q.code?.toUpperCase() === schedule.specificTestCode.toUpperCase()) ||
+        (schedule.specificPaperId && q.paperId === schedule.specificPaperId)
+    );
+    defaultTitle =
+      matched?.title || `મોક ટેસ્ટ [${schedule.specificTestCode || "TEST"}]`;
+    subjectLabel = matched?.subject || matched?.title || "વિશેષ મોક ટેસ્ટ";
+  } else if (schedule.mode === "subject_wise" && schedule.subject) {
+    defaultTitle = `${schedule.subject} મોક ટેસ્ટ`;
+    subjectLabel = schedule.subject;
+  } else if (
+    schedule.mode === "all_mixed" &&
+    Array.isArray(schedule.selectedSubjects) &&
+    schedule.selectedSubjects.length > 0
+  ) {
+    const preview = schedule.selectedSubjects.slice(0, 3).join(", ");
+    const extra =
+      schedule.selectedSubjects.length > 3
+        ? ` +${schedule.selectedSubjects.length - 3}`
+        : "";
+    defaultTitle = `${preview}${extra} મોક ટેસ્ટ`;
+    subjectLabel = schedule.selectedSubjects.join(", ");
+  }
+
+  const ordered =
+    schedule.shuffleQuestions !== false ? shuffle(scoped) : scoped;
+
+  return {
+    title: (schedule.title || "").trim() || defaultTitle,
+    subject: (schedule.subject || "").trim() || subjectLabel,
+    setHint,
+    questions: ordered,
+  };
 };
 
 export const buildQuizFromSchedule = async (
@@ -459,30 +559,8 @@ export const dispatchSchedule = async (
       };
     }
 
-    // Reuse the exact quiz that was pre-built for the 1-hour Pre-Test Study Feed
-    // so students get the exact same questions whose explanations they just revised.
-    let quiz: TelegramQuiz | null = null;
-    const preparedStudy = await getPreTestStudyForGroup(targetGroupId).catch(
-      () => null
-    );
-    const todayIst = getIstParts().day;
-    if (
-      preparedStudy &&
-      preparedStudy.scheduleId === activeTarget.id &&
-      preparedStudy.preparedQuizCode &&
-      (options.force || preparedStudy.targetDay === todayIst)
-    ) {
-      const loadedPrepared = await getServerQuizByCode(
-        preparedStudy.preparedQuizCode
-      ).catch(() => null);
-      if (loadedPrepared && Array.isArray(loadedPrepared.questions) && loadedPrepared.questions.length > 0) {
-        quiz = loadedPrepared;
-      }
-    }
-
-    if (!quiz) {
-      quiz = await buildQuizFromSchedule(activeTarget);
-    }
+    // Always build fresh random/configured questions when the scheduled test launches
+    const quiz = await buildQuizFromSchedule(activeTarget);
     if (!quiz) {
       return {
         ok: false,
@@ -788,6 +866,7 @@ export const runUpcomingTestReminders =
         if (hasActiveQuiz) continue;
 
         // Within 1 hour before test start, launch single-message 15s Live Study Revision Feed
+        // alongside the normal 3-minute countdown reminder (both run together!).
         if (
           schedule.preTestStudyEnabled !== false &&
           minutesLeft <= PRETEST_STUDY_WINDOW_MINUTES
@@ -797,7 +876,7 @@ export const runUpcomingTestReminders =
             groupId,
             schedule,
             targetDay,
-            buildQuiz: buildQuizFromSchedule,
+            loadStudyPool: collectAllStudyPoolForSchedule,
           }).catch(() => ({ active: false, startedNew: false }));
 
           if (studyRes.active) {
@@ -805,11 +884,10 @@ export const runUpcomingTestReminders =
             if (studyRes.startedNew) {
               output.studyStarted = (output.studyStarted || 0) + 1;
             }
-            continue;
           }
         }
 
-        // Fallback to plain countdown reminder only if enabled & inside its window
+        // Also send the normal 3-minute auto-deleting countdown reminder if enabled & inside window
         if (windowMin === 0 || minutesLeft > windowMin) continue;
 
         const prevReminder = existingReminders.find(

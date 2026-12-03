@@ -157,7 +157,7 @@ export interface PreTestStudyRecord {
   setHint?: string;
   questionCount: number;
   timePerQuestion: number;
-  preparedQuizCode: string;
+  preparedQuizCode?: string;
   messageId: number;
   items: PreTestStudyItem[];
   currentIndex: number;
