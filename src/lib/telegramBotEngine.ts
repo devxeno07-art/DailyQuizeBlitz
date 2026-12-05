@@ -35,6 +35,11 @@ import {
   clearPreTestStudy,
 } from "./serverStorage";
 import { acquireRedisLock, releaseRedisLock } from "./kvStore";
+import {
+  safeTruncate,
+  sanitizePayloadDeep,
+  sanitizeUnicodeText,
+} from "./unicode";
 
 export interface BotProcessResult {
   handled: boolean;
@@ -338,10 +343,8 @@ const escapeHtml = (value: unknown): string =>
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 
-const truncate = (value: unknown, max: number): string => {
-  const text = String(value ?? "");
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-};
+const truncate = (value: unknown, max: number): string =>
+  safeTruncate(value, max, { ellipsis: true });
 
 const userDisplayName = (user: any): string => {
   if (!user) return "અજાણ્યો વિદ્યાર્થી";
@@ -364,10 +367,11 @@ const callTelegram = async (
   payload: Record<string, any>
 ): Promise<{ ok: boolean; result?: any; description?: string }> => {
   try {
+    const safePayload = sanitizePayloadDeep(payload);
     const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(safePayload),
       cache: "no-store",
     });
     const data = await res.json();
@@ -579,9 +583,9 @@ const preparePollOptions = (question: any): PollPreparation | null => {
 
   const seen = new Set<string>();
   const options = mapped.map((entry) => {
-    let text = entry.text.slice(0, 100);
+    let text = safeTruncate(entry.text, 100, { ellipsis: false });
     while (seen.has(text)) {
-      text = `${text.slice(0, 99)} `;
+      text = `${safeTruncate(text, 99, { ellipsis: false })} `;
     }
     seen.add(text);
     return text;
@@ -788,7 +792,11 @@ const buildLeaderboardText = (
   const rows = shown
     .map((participant, index) => {
       const rank = formatRankBadge(index, true);
-      const name = truncate(participant.name, 14).padEnd(15);
+      const safeName = truncate(
+        sanitizeUnicodeText(participant.name).trim() || "વિદ્યાર્થી",
+        14
+      );
+      const name = `\u2068${safeName}\u2069`.padEnd(17);
       const score = `${participant.score}/${totalQuestions}`.padEnd(9);
       const wrong = String(participant.wrong).padEnd(7);
       const percentage = (
@@ -857,9 +865,12 @@ const sendLeaderboardTable = async (
           totalQuestions > 0
             ? ((p.score / totalQuestions) * 100).toFixed(1)
             : "0.0";
+        const displayName =
+          truncate(sanitizeUnicodeText(p.name).trim() || "વિદ્યાર્થી", 16) ||
+          "વિદ્યાર્થી";
         return [
           { text: formatRankBadge(idx, false), align: "center" },
-          { text: truncate(p.name, 16), align: "left" },
+          { text: displayName, align: "left" },
           { text: `${p.score}/${totalQuestions}`, align: "center" },
           { text: String(p.wrong), align: "center" },
           { text: `${pct}%`, align: "center" },
@@ -2260,7 +2271,7 @@ const handleStartMistakeBotQuiz = async (
       if (keyboard.length < 5) {
         keyboard.push([
           {
-            text: `▶️ ${q.code} (${qCount} MCQs) - ${q.title.slice(0, 24)}`,
+            text: `▶️ ${q.code} (${qCount} MCQs) - ${truncate(q.title, 24)}`,
             callback_data: `/quiz ${q.code}`,
           },
         ]);

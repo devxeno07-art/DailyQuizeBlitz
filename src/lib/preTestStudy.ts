@@ -28,6 +28,7 @@ import {
   editMessageTextDetailed,
   sendMessageAndGetId,
 } from "./telegramBotEngine";
+import { safeTruncate } from "./unicode";
 
 export const PRETEST_STUDY_INTERVAL_MS = 15_000;
 export const PRETEST_STUDY_WINDOW_MINUTES = 60;
@@ -39,11 +40,8 @@ const escapeHtml = (value: unknown): string =>
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 
-const truncateText = (value: string, maxLen: number): string => {
-  const clean = String(value || "").trim();
-  if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
-};
+const truncateText = (value: string, maxLen: number): string =>
+  safeTruncate(String(value || "").trim(), maxLen, { ellipsis: true });
 
 export const computeScheduledUtcMs = (
   targetDay: string,

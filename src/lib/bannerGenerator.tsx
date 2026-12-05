@@ -1,6 +1,7 @@
 import React from "react";
 import { ImageResponse } from "next/og";
 import { TelegramQuizSession, TelegramParticipant } from "@/types";
+import { safeTruncate } from "./unicode";
 
 interface FormattedRanker {
   rank: number;
@@ -68,7 +69,7 @@ const getRankerData = (
 
   return {
     rank,
-    name: name.length > 16 ? name.slice(0, 15) + "…" : name,
+    name: safeTruncate(name, 16),
     handle,
     scoreText,
     timeText,
@@ -240,7 +241,7 @@ export const generateTop3Banner = async (
                   marginTop: "4px",
                 }}
               >
-                {title.length > 40 ? title.slice(0, 39) + "…" : title}
+                {safeTruncate(title, 40)}
               </span>
               {subject ? (
                 <span
@@ -251,7 +252,7 @@ export const generateTop3Banner = async (
                     marginTop: "2px",
                   }}
                 >
-                  {subject.length > 50 ? subject.slice(0, 49) + "…" : subject}
+                  {safeTruncate(subject, 50)}
                 </span>
               ) : null}
             </div>
